@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <usbdrvce.h>
 #include <msddrvce.h>
 #include <fatdrvce.h>
@@ -12,6 +13,8 @@ extern "C" {
 #endif
 
 #define USB_MAX_PARTITIONS 4
+#define USB_MAX_ENTRIES    256
+#define USB_MAX_PATH_LEN   256
 
 typedef enum {
     USB_STATE_DISCONNECTED = 0,
@@ -20,6 +23,20 @@ typedef enum {
     USB_STATE_MOUNTED,
     USB_STATE_ERROR
 } usb_mount_state_t;
+
+typedef struct {
+    char     name[14];    /* 8.3 filename + null terminator */
+    uint32_t size;        /* File size in bytes (0 for directories) */
+    uint8_t  attrib;      /* Raw FAT attribute bitmask */
+    bool     is_dir;      /* True if directory or ".." */
+    bool     is_parent;   /* True for synthetic ".." navigation entry */
+    bool     selected;    /* Marked for batch copy/move/delete */
+} usb_entry_t;
+
+typedef struct {
+    usb_entry_t entries[USB_MAX_ENTRIES];
+    size_t      count;
+} usb_dir_list_t;
 
 typedef struct {
     usb_mount_state_t state;
@@ -32,30 +49,30 @@ typedef struct {
     uint8_t           active_partition;
     msd_partition_t   partitions[USB_MAX_PARTITIONS];
     int               last_error;
+
+    char              cwd[USB_MAX_PATH_LEN];
+    usb_dir_list_t    dir_list;
 } usb_vfs_ctx_t;
 
-/**
- * Initializes usbdrvce and prepares the hot-plug context.
- * Must be paired with vfs_usb_cleanup() before program exit.
- */
 bool vfs_usb_init(usb_vfs_ctx_t *ctx);
-
-/**
- * Advances USB events and drives mounting transitions.
- * Call once per frame inside the main event loop.
- */
 void vfs_usb_poll(usb_vfs_ctx_t *ctx);
-
-/**
- * Safely flushes and unmounts FAT32 and MSD without tearing down the USB host.
- * Call this when the user selects "Safely Eject".
- */
 void vfs_usb_eject(usb_vfs_ctx_t *ctx);
+void vfs_usb_cleanup(usb_vfs_ctx_t *ctx);
 
 /**
- * Tears down active mounts and shuts down usbdrvce completely.
+ * Reads all entries in ctx->cwd into ctx->dir_list (folders sorted first).
  */
-void vfs_usb_cleanup(usb_vfs_ctx_t *ctx);
+bool vfs_usb_scan_dir(usb_vfs_ctx_t *ctx);
+
+/**
+ * Enters a child directory name (or ".." to move up one level) and rescans.
+ */
+bool vfs_usb_enter_dir(usb_vfs_ctx_t *ctx, const char *dir_name);
+
+/**
+ * Navigates to the parent directory of ctx->cwd and rescans.
+ */
+bool vfs_usb_go_up(usb_vfs_ctx_t *ctx);
 
 #ifdef __cplusplus
 }

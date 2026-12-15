@@ -1,4 +1,5 @@
 #include "vfs_usb.h"
+#include "fatdrvce.h"
 #include <string.h>
 
 /* -------------------------------------------------------------------------
@@ -28,6 +29,8 @@ static void unmount_storage(usb_vfs_ctx_t *ctx) {
     }
     ctx->partition_count = 0;
     ctx->active_partition = 0;
+    ctx->dir_list.count = 0;
+    strcpy(ctx->cwd, "/");
 }
 
 /* -------------------------------------------------------------------------
@@ -40,7 +43,6 @@ static usb_error_t usb_event_handler(usb_event_t event, void *event_data, usb_ca
     switch (event) {
         case USB_DEVICE_CONNECTED_EVENT: {
             usb_device_t dev = (usb_device_t)event_data;
-            /* Keep a reference and trigger a USB bus reset to begin enumeration */
             usb_RefDevice(dev);
             usb_ResetDevice(dev);
             ctx->state = USB_STATE_ENUMERATING;
@@ -49,7 +51,6 @@ static usb_error_t usb_event_handler(usb_event_t event, void *event_data, usb_ca
 
         case USB_DEVICE_ENABLED_EVENT: {
             usb_device_t dev = (usb_device_t)event_data;
-            /* Ignore secondary devices if one is already active */
             if (ctx->usb_dev == NULL) {
                 ctx->usb_dev = dev;
                 ctx->state = USB_STATE_DEVICE_READY;
@@ -76,12 +77,13 @@ static usb_error_t usb_event_handler(usb_event_t event, void *event_data, usb_ca
 }
 
 /* -------------------------------------------------------------------------
- * Public API
+ * Lifecycle & Mounting
  * ------------------------------------------------------------------------- */
 
 bool vfs_usb_init(usb_vfs_ctx_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->state = USB_STATE_DISCONNECTED;
+    strcpy(ctx->cwd, "/");
 
     usb_error_t err = usb_Init(usb_event_handler, ctx, NULL, USB_DEFAULT_INIT_FLAGS);
     if (err != USB_SUCCESS) {
@@ -101,13 +103,8 @@ static void mount_device(usb_vfs_ctx_t *ctx) {
     }
     ctx->msd_open = true;
 
-    /* Discover MBR/GPT partitions */
     ctx->partition_count = msd_FindPartitions(&ctx->msd, ctx->partitions, USB_MAX_PARTITIONS);
 
-    /*
-     * Superfloppy fallback: Some flash drives are formatted directly as FAT32
-     * without an MBR/GPT partition table (partition_count == 0, start LBA = 0).
-     */
     uint32_t start_lba = 0;
     if (ctx->partition_count > 0) {
         ctx->active_partition = 0;
@@ -131,13 +128,13 @@ static void mount_device(usb_vfs_ctx_t *ctx) {
 
     ctx->fat_mounted = true;
     ctx->state = USB_STATE_MOUNTED;
+    strcpy(ctx->cwd, "/");
+    vfs_usb_scan_dir(ctx);
 }
 
 void vfs_usb_poll(usb_vfs_ctx_t *ctx) {
-    /* Pump USB host controller events */
     usb_HandleEvents();
 
-    /* Complete MSD + FAT mounting outside the USB callback context */
     if (ctx->state == USB_STATE_DEVICE_READY && ctx->usb_dev != NULL) {
         mount_device(ctx);
     }
@@ -157,4 +154,143 @@ void vfs_usb_cleanup(usb_vfs_ctx_t *ctx) {
         ctx->usb_dev = NULL;
     }
     usb_Cleanup();
+}
+
+/* -------------------------------------------------------------------------
+ * FAT32 Directory Listing & Folder Traversal
+ * ------------------------------------------------------------------------- */
+
+static void insert_sorted_entry(usb_dir_list_t *list, const usb_entry_t *item) {
+    if (list->count >= USB_MAX_ENTRIES) {
+        return;
+    }
+
+    /* Keep ".." pinned at index 0, then directories before files */
+    size_t pos = list->count;
+    while (pos > 0) {
+        const usb_entry_t *prev = &list->entries[pos - 1];
+        if (prev->is_parent) {
+            break;
+        }
+        if (prev->is_dir && !item->is_dir) {
+            break;
+        }
+        if (prev->is_dir == item->is_dir && strcmp(prev->name, item->name) <= 0) {
+            break;
+        }
+        list->entries[pos] = list->entries[pos - 1];
+        pos--;
+    }
+
+    list->entries[pos] = *item;
+    list->count++;
+}
+
+bool vfs_usb_scan_dir(usb_vfs_ctx_t *ctx) {
+    if (!ctx->fat_mounted) {
+        ctx->dir_list.count = 0;
+        return false;
+    }
+
+    fat_dir_t dir;
+    fat_error_t err = fat_OpenDir(&ctx->fat, ctx->cwd, &dir);
+    if (err != FAT_SUCCESS) {
+        ctx->last_error = err;
+        return false;
+    }
+
+    ctx->dir_list.count = 0;
+
+    /* Synthesize ".." entry whenever not at the root directory */
+    if (strcmp(ctx->cwd, "/") != 0) {
+        usb_entry_t parent;
+        memset(&parent, 0, sizeof(parent));
+        strcpy(parent.name, "..");
+        parent.is_dir = true;
+        parent.is_parent = true;
+        ctx->dir_list.entries[ctx->dir_list.count++] = parent;
+    }
+
+    fat_dir_entry_t raw;
+    while (fat_ReadDir(&dir, &raw) == FAT_SUCCESS) {
+        if (raw.name[0] == '\0') {
+            break;
+        }
+
+        /* Skip volume labels and raw "." / ".." entries */
+        if (raw.attrib & FAT_VOLLABEL) {
+            continue;
+        }
+        if (strcmp(raw.name, ".") == 0 || strcmp(raw.name, "..") == 0) {
+            continue;
+        }
+
+        usb_entry_t item;
+        memset(&item, 0, sizeof(item));
+        strncpy(item.name, raw.name, sizeof(item.name) - 1);
+        item.size     = raw.size;
+        item.attrib   = raw.attrib;
+        item.is_dir   = ((raw.attrib & FAT_DIR) != 0);
+        item.is_parent = false;
+        item.selected = false;
+
+        insert_sorted_entry(&ctx->dir_list, &item);
+    }
+
+    fat_CloseDir(&dir);
+    return true;
+}
+
+bool vfs_usb_go_up(usb_vfs_ctx_t *ctx) {
+    if (!ctx->fat_mounted || strcmp(ctx->cwd, "/") == 0) {
+        return false;
+    }
+
+    static char backup[USB_MAX_PATH_LEN];
+    strcpy(backup, ctx->cwd);
+
+    char *last_slash = strrchr(ctx->cwd, '/');
+    if (last_slash == NULL || last_slash == ctx->cwd) {
+        strcpy(ctx->cwd, "/");
+    } else {
+        *last_slash = '\0';
+    }
+
+    if (!vfs_usb_scan_dir(ctx)) {
+        strcpy(ctx->cwd, backup);
+        return false;
+    }
+    return true;
+}
+
+bool vfs_usb_enter_dir(usb_vfs_ctx_t *ctx, const char *dir_name) {
+    if (!ctx->fat_mounted || dir_name == NULL) {
+        return false;
+    }
+
+    if (strcmp(dir_name, "..") == 0) {
+        return vfs_usb_go_up(ctx);
+    }
+
+    static char backup[USB_MAX_PATH_LEN];
+    strcpy(backup, ctx->cwd);
+
+    size_t cwd_len = strlen(ctx->cwd);
+    size_t name_len = strlen(dir_name);
+    bool at_root = (cwd_len == 1 && ctx->cwd[0] == '/');
+
+    if (cwd_len + (at_root ? 0 : 1) + name_len >= USB_MAX_PATH_LEN) {
+        return false;
+    }
+
+    if (!at_root) {
+        strcat(ctx->cwd, "/");
+    }
+    strcat(ctx->cwd, dir_name);
+
+    if (!vfs_usb_scan_dir(ctx)) {
+        strcpy(ctx->cwd, backup);
+        return false;
+    }
+    return true;
 }
