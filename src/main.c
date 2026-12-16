@@ -8,6 +8,7 @@
 #include "vfs/vfs_usb.h"
 #include "vfs/vfs_calc.h"
 #include "transfer/copy_engine.h"
+#include "transfer/ti_format.h"
 #include "transfer/launcher.h"
 #include "ui/ui_progress.h"
 
@@ -65,6 +66,10 @@ static size_t           rename_len = 0;
 static bool             rename_digit_mode = false;
 static bool             gc_redraw_pending = false;
 
+/* Scratch buffers in .bss for preserving marks across full rescans */
+static char             saved_calc_marks[CALC_MAX_ENTRIES][9];
+static char             saved_usb_marks[USB_MAX_ENTRIES][13];
+
 /* Confirmation modal state */
 static menu_action_id_t pending_action = ACT_CLOSE_MENU;
 static char             confirm_title[28];
@@ -91,7 +96,6 @@ static int on_prgm_return(void *data, int retval) {
     memset(status_toast, 0, sizeof(status_toast));
     if (retval != 0) {
         strcpy(status_toast, "Prgm exit code: ");
-        /* Append signed integer without pulling in full sprintf */
         char num[12];
         int v = retval;
         size_t pos = 0;
@@ -136,6 +140,59 @@ static void set_toast(const char *msg) {
     strncpy(status_toast, msg, sizeof(status_toast) - 1);
 }
 
+static void set_batch_toast(const char *verb, size_t count, const char *noun) {
+    memset(status_toast, 0, sizeof(status_toast));
+    strncpy(status_toast, verb, sizeof(status_toast) - 1);
+
+    size_t len = strlen(status_toast);
+    if (len + 2 < sizeof(status_toast)) {
+        status_toast[len++] = ' ';
+        char rev[10];
+        size_t r = 0;
+        size_t v = count;
+        do {
+            rev[r++] = (char)('0' + (v % 10U));
+            v /= 10U;
+        } while (v > 0U && r < sizeof(rev));
+        while (r > 0 && len + 1 < sizeof(status_toast)) {
+            status_toast[len++] = rev[--r];
+        }
+        status_toast[len] = '\0';
+    }
+
+    strncat(status_toast, " ", sizeof(status_toast) - strlen(status_toast) - 1);
+    strncat(status_toast, noun, sizeof(status_toast) - strlen(status_toast) - 1);
+}
+
+static bool ci_equals(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'a' && ca <= 'z') ca -= 32;
+        if (cb >= 'a' && cb <= 'z') cb -= 32;
+        if (ca != cb) return false;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static void build_usb_item_path(const char *name, char out[USB_MAX_PATH_LEN]) {
+    size_t cwd_len = strlen(usb_ctx.cwd);
+    if (cwd_len == 1 && usb_ctx.cwd[0] == '/') {
+        out[0] = '/';
+        strncpy(&out[1], name, USB_MAX_PATH_LEN - 2);
+        out[USB_MAX_PATH_LEN - 1] = '\0';
+    } else {
+        strncpy(out, usb_ctx.cwd, USB_MAX_PATH_LEN - 1);
+        out[USB_MAX_PATH_LEN - 1] = '\0';
+        size_t cur = strlen(out);
+        if (cur + 1 < USB_MAX_PATH_LEN) {
+            out[cur++] = '/';
+            strncpy(&out[cur], name, USB_MAX_PATH_LEN - cur - 1);
+            out[USB_MAX_PATH_LEN - 1] = '\0';
+        }
+    }
+}
+
 static bool is_8xp_filename(const char *name) {
     const char *dot = strrchr(name, '.');
     if (!dot || strlen(dot + 1) != 3) {
@@ -167,6 +224,98 @@ static void clamp_view(pane_view_t *view, size_t count) {
     }
 }
 
+static void focus_usb_filename(pane_view_t *usb_view, const char *target_name) {
+    for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
+        if (ci_equals(usb_ctx.dir_list.entries[i].name, target_name)) {
+            usb_view->cursor = i;
+            clamp_view(usb_view, usb_ctx.dir_list.count);
+            return;
+        }
+    }
+}
+
+static void focus_calc_from_usb_name(pane_view_t *calc_view, const char *usb_filename) {
+    if (calc_list.count == 0) {
+        return;
+    }
+
+    char stem[9];
+    memset(stem, 0, sizeof(stem));
+    for (size_t i = 0; usb_filename[i] != '\0' && usb_filename[i] != '.' && i < 8; i++) {
+        char c = usb_filename[i];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        stem[i] = c;
+    }
+
+    for (size_t i = 0; i < calc_list.count; i++) {
+        if (ci_equals(calc_list.entries[i].display_name, stem)) {
+            calc_view->cursor = i;
+            clamp_view(calc_view, calc_list.count);
+            return;
+        }
+    }
+
+    /* TI-OS appends newly created variables at the end of the VAT */
+    calc_view->cursor = calc_list.count - 1;
+    clamp_view(calc_view, calc_list.count);
+}
+
+static void refresh_all_panes(pane_view_t *calc_view, pane_view_t *usb_view, bool preserve_marks) {
+    size_t saved_calc_n = 0;
+    size_t saved_usb_n = 0;
+
+    if (preserve_marks) {
+        for (size_t i = 0; i < calc_list.count && saved_calc_n < CALC_MAX_ENTRIES; i++) {
+            if (calc_list.entries[i].selected) {
+                strncpy(saved_calc_marks[saved_calc_n], calc_list.entries[i].raw_name, 8);
+                saved_calc_marks[saved_calc_n][8] = '\0';
+                saved_calc_n++;
+            }
+        }
+        if (usb_ctx.state == USB_STATE_MOUNTED) {
+            for (size_t i = 0; i < usb_ctx.dir_list.count && saved_usb_n < USB_MAX_ENTRIES; i++) {
+                if (usb_ctx.dir_list.entries[i].selected && !usb_ctx.dir_list.entries[i].is_dir) {
+                    strncpy(saved_usb_marks[saved_usb_n], usb_ctx.dir_list.entries[i].name, 12);
+                    saved_usb_marks[saved_usb_n][12] = '\0';
+                    saved_usb_n++;
+                }
+            }
+        }
+    }
+
+    vfs_calc_scan(&calc_list);
+    if (preserve_marks && saved_calc_n > 0) {
+        for (size_t i = 0; i < calc_list.count; i++) {
+            for (size_t j = 0; j < saved_calc_n; j++) {
+                if (strcmp(calc_list.entries[i].raw_name, saved_calc_marks[j]) == 0) {
+                    calc_list.entries[i].selected = true;
+                    break;
+                }
+            }
+        }
+    }
+    clamp_view(calc_view, calc_list.count);
+
+    if (usb_ctx.state == USB_STATE_MOUNTED) {
+        vfs_usb_scan_dir(&usb_ctx);
+        if (preserve_marks && saved_usb_n > 0) {
+            for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
+                if (usb_ctx.dir_list.entries[i].is_dir) continue;
+                for (size_t j = 0; j < saved_usb_n; j++) {
+                    if (strcmp(usb_ctx.dir_list.entries[i].name, saved_usb_marks[j]) == 0) {
+                        usb_ctx.dir_list.entries[i].selected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        clamp_view(usb_view, usb_ctx.dir_list.count);
+    } else {
+        usb_view->cursor = 0;
+        usb_view->scroll = 0;
+    }
+}
+
 static size_t count_selected_items(active_pane_t pane) {
     size_t n = 0;
     if (pane == PANE_CALC) {
@@ -175,7 +324,7 @@ static size_t count_selected_items(active_pane_t pane) {
         }
     } else {
         for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
-            if (usb_ctx.dir_list.entries[i].selected) n++;
+            if (usb_ctx.dir_list.entries[i].selected && !usb_ctx.dir_list.entries[i].is_dir) n++;
         }
     }
     return n;
@@ -259,6 +408,11 @@ static void execute_action(
     pane_view_t *calc_view,
     pane_view_t *usb_view
 ) {
+    char created_usb_name[13] = {0};
+    char copied_usb_src[13] = {0};
+    bool scroll_usb_dest = false;
+    bool scroll_calc_dest = false;
+
     if (pane == PANE_CALC && calc_list.count > 0) {
         calc_entry_t *e = &calc_list.entries[calc_view->cursor];
 
@@ -272,13 +426,11 @@ static void execute_action(
             case ACT_COPY_SINGLE:
             case ACT_MOVE_SINGLE: {
                 bool is_move = (act == ACT_MOVE_SINGLE);
+                ti_format_build_usb_filename(e->display_name, e->type, created_usb_name);
                 copy_result_t res = copy_calc_to_usb(&usb_ctx, e, is_move);
                 set_toast(copy_engine_strerror(res));
-                vfs_usb_scan_dir(&usb_ctx);
-                clamp_view(usb_view, usb_ctx.dir_list.count);
-                if (is_move && res == COPY_OK) {
-                    vfs_calc_scan(&calc_list);
-                    clamp_view(calc_view, calc_list.count);
+                if (res == COPY_OK) {
+                    scroll_usb_dest = true;
                 }
                 break;
             }
@@ -287,37 +439,50 @@ static void execute_action(
             case ACT_MOVE_BATCH: {
                 bool is_move = (act == ACT_MOVE_BATCH);
                 copy_result_t last_res = COPY_OK;
+                size_t done = 0;
+
                 for (size_t i = 0; i < calc_list.count; i++) {
                     if (!calc_list.entries[i].selected) continue;
                     last_res = copy_calc_to_usb(&usb_ctx, &calc_list.entries[i], is_move);
                     if (last_res != COPY_OK) break;
                     calc_list.entries[i].selected = false;
+                    done++;
                 }
-                set_toast(copy_engine_strerror(last_res));
-                vfs_usb_scan_dir(&usb_ctx);
-                clamp_view(usb_view, usb_ctx.dir_list.count);
-                vfs_calc_scan(&calc_list);
-                clamp_view(calc_view, calc_list.count);
+
+                if (last_res == COPY_OK) {
+                    set_batch_toast(is_move ? "Moved" : "Copied", done, "var(s)");
+                } else {
+                    set_toast(copy_engine_strerror(last_res));
+                }
                 break;
             }
 
             case ACT_DELETE_SINGLE: {
                 calc_op_result_t res = vfs_calc_delete(e);
                 set_toast(vfs_calc_strerror(res));
-                vfs_calc_scan(&calc_list);
-                clamp_view(calc_view, calc_list.count);
                 break;
             }
 
             case ACT_DELETE_BATCH: {
+                size_t deleted = 0;
+                calc_op_result_t last_err = CALC_OK;
+
                 for (size_t i = 0; i < calc_list.count; i++) {
-                    if (calc_list.entries[i].selected) {
-                        vfs_calc_delete(&calc_list.entries[i]);
+                    if (!calc_list.entries[i].selected) continue;
+                    calc_op_result_t res = vfs_calc_delete(&calc_list.entries[i]);
+                    if (res == CALC_OK) {
+                        calc_list.entries[i].selected = false;
+                        deleted++;
+                    } else {
+                        last_err = res;
                     }
                 }
-                set_toast("Deleted marked variables");
-                vfs_calc_scan(&calc_list);
-                clamp_view(calc_view, calc_list.count);
+
+                if (last_err == CALC_OK) {
+                    set_batch_toast("Deleted", deleted, "var(s)");
+                } else {
+                    set_toast(vfs_calc_strerror(last_err));
+                }
                 break;
             }
 
@@ -358,13 +523,11 @@ static void execute_action(
             case ACT_COPY_SINGLE:
             case ACT_MOVE_SINGLE: {
                 bool is_move = (act == ACT_MOVE_SINGLE);
+                strncpy(copied_usb_src, ue->name, sizeof(copied_usb_src) - 1);
                 copy_result_t res = copy_usb_to_calc(&usb_ctx, ue, is_move);
                 set_toast(copy_engine_strerror(res));
-                vfs_calc_scan(&calc_list);
-                clamp_view(calc_view, calc_list.count);
-                if (is_move && res == COPY_OK) {
-                    vfs_usb_scan_dir(&usb_ctx);
-                    clamp_view(usb_view, usb_ctx.dir_list.count);
+                if (res == COPY_OK) {
+                    scroll_calc_dest = true;
                 }
                 break;
             }
@@ -373,60 +536,76 @@ static void execute_action(
             case ACT_MOVE_BATCH: {
                 bool is_move = (act == ACT_MOVE_BATCH);
                 copy_result_t last_res = COPY_OK;
+                size_t done = 0;
+
                 for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
                     if (!usb_ctx.dir_list.entries[i].selected || usb_ctx.dir_list.entries[i].is_dir) continue;
                     last_res = copy_usb_to_calc(&usb_ctx, &usb_ctx.dir_list.entries[i], is_move);
                     if (last_res != COPY_OK) break;
                     usb_ctx.dir_list.entries[i].selected = false;
+                    done++;
                 }
-                set_toast(copy_engine_strerror(last_res));
-                vfs_calc_scan(&calc_list);
-                clamp_view(calc_view, calc_list.count);
-                vfs_usb_scan_dir(&usb_ctx);
-                clamp_view(usb_view, usb_ctx.dir_list.count);
+
+                if (last_res == COPY_OK) {
+                    set_batch_toast(is_move ? "Moved" : "Copied", done, "file(s)");
+                    if (done > 0 && calc_list.count > 0) {
+                        scroll_calc_dest = true;
+                    }
+                } else {
+                    set_toast(copy_engine_strerror(last_res));
+                }
                 break;
             }
 
             case ACT_DELETE_SINGLE: {
                 char del_path[USB_MAX_PATH_LEN];
-                if (strcmp(usb_ctx.cwd, "/") == 0) {
-                    strcpy(del_path, "/");
-                    strcat(del_path, ue->name);
-                } else {
-                    strcpy(del_path, usb_ctx.cwd);
-                    strcat(del_path, "/");
-                    strcat(del_path, ue->name);
-                }
+                build_usb_item_path(ue->name, del_path);
                 fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
                 set_toast(err == FAT_SUCCESS ? "Deleted USB file" : "USB delete failed");
-                vfs_usb_scan_dir(&usb_ctx);
-                clamp_view(usb_view, usb_ctx.dir_list.count);
                 break;
             }
 
             case ACT_DELETE_BATCH: {
                 char del_path[USB_MAX_PATH_LEN];
+                size_t deleted = 0;
+                bool any_failed = false;
+
                 for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
                     usb_entry_t *item = &usb_ctx.dir_list.entries[i];
                     if (!item->selected || item->is_dir) continue;
-                    if (strcmp(usb_ctx.cwd, "/") == 0) {
-                        strcpy(del_path, "/");
-                        strcat(del_path, item->name);
+                    build_usb_item_path(item->name, del_path);
+                    if (fat_Delete(&usb_ctx.fat, del_path) == FAT_SUCCESS) {
+                        item->selected = false;
+                        deleted++;
                     } else {
-                        strcpy(del_path, usb_ctx.cwd);
-                        strcat(del_path, "/");
-                        strcat(del_path, item->name);
+                        any_failed = true;
                     }
-                    fat_Delete(&usb_ctx.fat, del_path);
                 }
-                set_toast("Deleted marked USB files");
-                vfs_usb_scan_dir(&usb_ctx);
-                clamp_view(usb_view, usb_ctx.dir_list.count);
+
+                if (!any_failed) {
+                    set_batch_toast("Deleted", deleted, "file(s)");
+                } else {
+                    set_toast("Some USB deletes failed");
+                }
                 break;
             }
 
             default:
                 break;
+        }
+    }
+
+    refresh_all_panes(calc_view, usb_view, true);
+
+    if (scroll_usb_dest && created_usb_name[0] != '\0') {
+        focus_usb_filename(usb_view, created_usb_name);
+    }
+    if (scroll_calc_dest) {
+        if (copied_usb_src[0] != '\0') {
+            focus_calc_from_usb_name(calc_view, copied_usb_src);
+        } else if (calc_list.count > 0) {
+            calc_view->cursor = calc_list.count - 1;
+            clamp_view(calc_view, calc_list.count);
         }
     }
 }
@@ -901,8 +1080,7 @@ static int app_loop(active_pane_t initial_pane) {
                 calc_entry_t *e = &calc_list.entries[calc_view.cursor];
                 calc_op_result_t res = vfs_calc_rename(e, rename_buf);
                 set_toast(vfs_calc_strerror(res));
-                vfs_calc_scan(&calc_list);
-                clamp_view(&calc_view, calc_list.count);
+                refresh_all_panes(&calc_view, &usb_view, true);
                 ui_mode = UI_MODE_BROWSE;
                 dirty = true;
             } else {
@@ -986,7 +1164,10 @@ static int app_loop(active_pane_t initial_pane) {
                     dirty = true;
                 } else {
                     usb_entry_t *ue = &usb_ctx.dir_list.entries[usb_view.cursor];
-                    if (!ue->is_parent) {
+                    if (ue->is_dir) {
+                        set_toast("Folders cannot be marked");
+                        dirty = true;
+                    } else {
                         ue->selected = !ue->selected;
                         dirty = true;
                     }

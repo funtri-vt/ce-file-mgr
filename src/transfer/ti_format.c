@@ -168,39 +168,48 @@ bool ti_format_inspect_usb_file(
 ) {
     memset(meta, 0, sizeof(*meta));
 
-    if (valid_bytes >= TI_BASE_HEADER_SIZE &&
-        total_file_size >= TI_FILE_MIN_OVERHEAD &&
+    if (valid_bytes >= 70U &&
+        total_file_size >= 72U &&
         memcmp(first_block, TI_SIGNATURE, sizeof(TI_SIGNATURE)) == 0) {
 
         uint16_t entry_hdr_len = read_u16_le(&first_block[55]);
         uint16_t var_data_len  = read_u16_le(&first_block[57]);
         uint8_t  var_type      = first_block[59];
         bool     has_prefix    = type_has_size_prefix(var_type);
-        size_t   data_offset   = has_prefix ? TI_FULL_HEADER_SIZE : TI_BASE_HEADER_SIZE;
 
-        if ((entry_hdr_len == 0x000D || entry_hdr_len == 0x000B) &&
-            valid_bytes >= data_offset &&
-            (!has_prefix || var_data_len >= TI_VAR_PREFIX_SIZE) &&
-            (uint32_t)var_data_len + TI_FILE_MIN_OVERHEAD <= total_file_size) {
+        if (entry_hdr_len == 0x000D || entry_hdr_len == 0x000B) {
+            size_t base_hdr    = (entry_hdr_len == 0x000D) ? TI_BASE_HEADER_SIZE : 70U;
+            size_t data_offset = has_prefix ? (base_hdr + TI_VAR_PREFIX_SIZE) : base_hdr;
 
-            uint16_t payload_size = has_prefix
-                ? (uint16_t)(var_data_len - TI_VAR_PREFIX_SIZE)
-                : var_data_len;
+            if (valid_bytes >= data_offset &&
+                (!has_prefix || var_data_len >= TI_VAR_PREFIX_SIZE) &&
+                (uint32_t)var_data_len + base_hdr + TI_FILE_CHECKSUM_SIZE <= total_file_size) {
 
-            /* Sanity-check that bytes 72..73 match (var_data_len - 2) */
-            if (has_prefix && read_u16_le(&first_block[72]) != payload_size) {
-                return false;
+                uint16_t payload_size = has_prefix
+                    ? (uint16_t)(var_data_len - TI_VAR_PREFIX_SIZE)
+                    : var_data_len;
+
+                meta->is_ti_file   = true;
+                meta->var_type     = var_type;
+                meta->payload_size = payload_size;
+                meta->data_offset  = data_offset;
+                meta->archived     = (entry_hdr_len == 0x000D) && ((first_block[69] & 0x80) != 0);
+
+                memcpy(meta->var_name, &first_block[60], 8);
+                meta->var_name[8] = '\0';
+                /* Strip trailing space-padding if written by third-party PC tools */
+                for (int i = 7; i >= 0; i--) {
+                    if (meta->var_name[i] == ' ' || meta->var_name[i] == '\0') {
+                        meta->var_name[i] = '\0';
+                    } else {
+                        break;
+                    }
+                }
+                if (meta->var_name[0] == '\0') {
+                    derive_appvar_name(usb_filename, meta->var_name);
+                }
+                return true;
             }
-
-            meta->is_ti_file   = true;
-            meta->var_type     = var_type;
-            meta->payload_size = payload_size;
-            meta->data_offset  = data_offset;
-            meta->archived     = (entry_hdr_len == 0x000D) && ((first_block[69] & 0x80) != 0);
-
-            memcpy(meta->var_name, &first_block[60], 8);
-            meta->var_name[8] = '\0';
-            return true;
         }
     }
 

@@ -11,6 +11,32 @@
 /* Placed in .bss to keep the 4 KiB hardware stack clean */
 static uint8_t io_buf[IO_CHUNK_BYTES];
 static char    full_path_buf[USB_MAX_PATH_LEN];
+static char    last_err_detail[42];
+
+static void set_err_detail(const char *prefix, int code) {
+    memset(last_err_detail, 0, sizeof(last_err_detail));
+    strncpy(last_err_detail, prefix, sizeof(last_err_detail) - 1);
+
+    if (code >= 0) {
+        size_t len = strlen(last_err_detail);
+        if (len + 4 < sizeof(last_err_detail)) {
+            last_err_detail[len++] = ' ';
+            last_err_detail[len++] = '(';
+            char rev[8];
+            size_t r = 0;
+            unsigned int v = (unsigned int)code;
+            do {
+                rev[r++] = (char)('0' + (v % 10U));
+                v /= 10U;
+            } while (v > 0U && r < sizeof(rev));
+            while (r > 0 && len + 2 < sizeof(last_err_detail)) {
+                last_err_detail[len++] = rev[--r];
+            }
+            last_err_detail[len++] = ')';
+            last_err_detail[len] = '\0';
+        }
+    }
+}
 
 static void build_usb_full_path(const char *cwd, const char *filename, char out[USB_MAX_PATH_LEN]) {
     size_t cwd_len = strlen(cwd);
@@ -31,16 +57,19 @@ static void build_usb_full_path(const char *cwd, const char *filename, char out[
 }
 
 const char *copy_engine_strerror(copy_result_t err) {
+    if (err != COPY_OK && last_err_detail[0] != '\0') {
+        return last_err_detail;
+    }
     switch (err) {
-        case COPY_OK:                return "Transfer complete";
-        case COPY_ERR_CANCELLED:     return "Transfer cancelled";
+        case COPY_OK:                  return "Transfer complete";
+        case COPY_ERR_CANCELLED:       return "Transfer cancelled";
         case COPY_ERR_USB_NOT_MOUNTED: return "USB not mounted";
-        case COPY_ERR_FILE_TOO_LARGE: return "Exceeds 64 KB limit";
-        case COPY_ERR_NO_RAM:        return "Not enough free RAM";
-        case COPY_ERR_CHECKSUM:      return "Bad .8x* checksum";
-        case COPY_ERR_READ_FAILED:   return "Read error";
-        case COPY_ERR_WRITE_FAILED:  return "Write error";
-        default:                     return "Transfer error";
+        case COPY_ERR_FILE_TOO_LARGE:  return "Exceeds 64 KB limit";
+        case COPY_ERR_NO_RAM:          return "Not enough free RAM";
+        case COPY_ERR_CHECKSUM:        return "Bad .8x* checksum";
+        case COPY_ERR_READ_FAILED:     return "Read error";
+        case COPY_ERR_WRITE_FAILED:    return "Write error";
+        default:                       return "Transfer error";
     }
 }
 
@@ -94,12 +123,16 @@ bool copy_usb_target_exists(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry) {
 }
 
 copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bool move_mode) {
+    last_err_detail[0] = '\0';
+
     if (!usb->fat_mounted) {
+        set_err_detail("USB not mounted", -1);
         return COPY_ERR_USB_NOT_MOUNTED;
     }
 
     uint8_t slot = ti_OpenVar(entry->raw_name, "r", entry->type);
     if (!slot) {
+        set_err_detail("Calc ti_OpenVar failed", -1);
         return COPY_ERR_READ_FAILED;
     }
 
@@ -121,21 +154,27 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
 
     fat_Delete(&usb->fat, full_path_buf);
 
-    if (fat_Create(&usb->fat, usb->cwd, usb_name, 0) != FAT_SUCCESS) {
+    fat_error_t ferr = fat_Create(&usb->fat, usb->cwd, usb_name, 0);
+    if (ferr != FAT_SUCCESS) {
         ti_Close(slot);
+        set_err_detail("USB fat_Create err", (int)ferr);
         return COPY_ERR_WRITE_FAILED;
     }
 
     fat_file_t dst;
-    if (fat_OpenFile(&usb->fat, full_path_buf, 0, &dst) != FAT_SUCCESS) {
+    ferr = fat_OpenFile(&usb->fat, full_path_buf, 0, &dst);
+    if (ferr != FAT_SUCCESS) {
         ti_Close(slot);
+        set_err_detail("USB fat_OpenFile err", (int)ferr);
         return COPY_ERR_WRITE_FAILED;
     }
 
-    if (fat_SetFileSize(&dst, total_file_size) != FAT_SUCCESS) {
+    ferr = fat_SetFileSize(&dst, total_file_size);
+    if (ferr != FAT_SUCCESS) {
         fat_CloseFile(&dst);
         fat_Delete(&usb->fat, full_path_buf);
         ti_Close(slot);
+        set_err_detail("USB SetFileSize err", (int)ferr);
         return COPY_ERR_WRITE_FAILED;
     }
 
@@ -160,6 +199,7 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
             size_t to_read = (payload_rem < space) ? payload_rem : space;
             size_t got = ti_Read(&io_buf[buf_fill], 1, to_read, slot);
             if (got != to_read) {
+                set_err_detail("Calc ti_Read failed", -1);
                 status = COPY_ERR_READ_FAILED;
                 break;
             }
@@ -192,6 +232,7 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
         }
 
         if (fat_WriteFile(&dst, blocks, io_buf) != blocks) {
+            set_err_detail("USB fat_WriteFile failed", -1);
             status = COPY_ERR_WRITE_FAILED;
             break;
         }
@@ -200,6 +241,7 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
         buf_fill = 0;
 
         if (!ui_progress_update(&prog, bytes_written, NULL)) {
+            set_err_detail("Transfer cancelled", -1);
             status = COPY_ERR_CANCELLED;
             break;
         }
@@ -222,25 +264,33 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
 }
 
 copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry, bool move_mode) {
+    last_err_detail[0] = '\0';
+
     if (!usb->fat_mounted) {
+        set_err_detail("USB not mounted", -1);
         return COPY_ERR_USB_NOT_MOUNTED;
     }
 
     build_usb_full_path(usb->cwd, usb_entry->name, full_path_buf);
 
     fat_file_t src;
-    if (fat_OpenFile(&usb->fat, full_path_buf, 0, &src) != FAT_SUCCESS) {
+    fat_error_t ferr = fat_OpenFile(&usb->fat, full_path_buf, 0, &src);
+    if (ferr != FAT_SUCCESS) {
+        set_err_detail("USB OpenFile err", (int)ferr);
         return COPY_ERR_READ_FAILED;
     }
 
     uint32_t file_size = fat_GetFileSize(&src);
     if (file_size == 0) {
         fat_CloseFile(&src);
+        set_err_detail("Empty 0-byte USB file", -1);
         return COPY_ERR_READ_FAILED;
     }
 
-    if (fat_ReadFile(&src, 1, io_buf) != 1) {
+    uint24_t blocks_read = fat_ReadFile(&src, 1, io_buf);
+    if (blocks_read != 1) {
         fat_CloseFile(&src);
+        set_err_detail("USB ReadFile blk0 err", (int)blocks_read);
         return COPY_ERR_READ_FAILED;
     }
 
@@ -248,17 +298,21 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
     ti_file_meta_t meta;
     if (!ti_format_inspect_usb_file(io_buf, first_valid, file_size, usb_entry->name, &meta)) {
         fat_CloseFile(&src);
+        set_err_detail("Unsupported/over-64K file", -1);
         return COPY_ERR_FILE_TOO_LARGE;
     }
 
-    if (os_MemChk(NULL) < ((size_t)meta.payload_size + 256U)) {
+    size_t free_ram = os_MemChk(NULL);
+    if (free_ram < ((size_t)meta.payload_size + 256U)) {
         fat_CloseFile(&src);
+        set_err_detail("Low RAM: need", (int)(meta.payload_size + 256U));
         return COPY_ERR_NO_RAM;
     }
 
     uint8_t slot = ti_OpenVar(meta.var_name, "w", meta.var_type);
     if (!slot) {
         fat_CloseFile(&src);
+        set_err_detail("Calc OpenVar failed", (int)meta.var_type);
         return COPY_ERR_WRITE_FAILED;
     }
 
@@ -279,12 +333,14 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
     if (avail_in_first > 0 && payload_rem > 0) {
         size_t to_write = (payload_rem < avail_in_first) ? payload_rem : avail_in_first;
         if (ti_Write(&io_buf[start_offset], 1, to_write, slot) != to_write) {
+            set_err_detail("Calc ti_Write failed", -1);
             status = COPY_ERR_WRITE_FAILED;
         } else {
             calc_crc = ti_format_checksum_update(calc_crc, &io_buf[start_offset], to_write);
             payload_rem = (uint16_t)(payload_rem - to_write);
             bytes_copied += (uint32_t)to_write;
             if (!ui_progress_update(&prog, bytes_copied, NULL)) {
+                set_err_detail("Transfer cancelled", -1);
                 status = COPY_ERR_CANCELLED;
             }
         }
@@ -294,6 +350,7 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
     while (status == COPY_OK && payload_rem > 0) {
         uint32_t rem_file = file_size - file_pos;
         if (rem_file == 0) {
+            set_err_detail("Unexpected USB EOF", -1);
             status = COPY_ERR_READ_FAILED;
             break;
         }
@@ -302,12 +359,14 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
         uint24_t blocks = (uint24_t)((chunk_bytes + FAT_BLOCK_SIZE - 1U) / FAT_BLOCK_SIZE);
 
         if (fat_ReadFile(&src, blocks, io_buf) != blocks) {
+            set_err_detail("USB chunk ReadFile err", -1);
             status = COPY_ERR_READ_FAILED;
             break;
         }
 
         size_t to_write = (payload_rem < chunk_bytes) ? payload_rem : (size_t)chunk_bytes;
         if (ti_Write(io_buf, 1, to_write, slot) != to_write) {
+            set_err_detail("Calc chunk ti_Write err", -1);
             status = COPY_ERR_WRITE_FAILED;
             break;
         }
@@ -318,6 +377,7 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
         file_pos += chunk_bytes;
 
         if (!ui_progress_update(&prog, bytes_copied, NULL)) {
+            set_err_detail("Transfer cancelled", -1);
             status = COPY_ERR_CANCELLED;
             break;
         }
