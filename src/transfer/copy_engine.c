@@ -5,7 +5,6 @@
 #include <fileioc.h>
 #include <ti/vars.h>
 
-/* FAT_BLOCK_SIZE (512) is already defined in <fatdrvce.h> */
 #define CHUNK_BLOCKS     8U
 #define IO_CHUNK_BYTES   (FAT_BLOCK_SIZE * CHUNK_BLOCKS) /* 4096 bytes */
 
@@ -105,13 +104,21 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
     }
 
     uint16_t payload_size = ti_GetSize(slot);
-    uint32_t total_file_size = (uint32_t)payload_size + TI_FILE_OVERHEAD;
+    uint16_t crc = 0;
+    size_t hdr_size = ti_format_write_header(
+        io_buf,
+        entry->raw_name,
+        entry->type,
+        payload_size,
+        entry->archived,
+        &crc
+    );
+    uint32_t total_file_size = (uint32_t)hdr_size + (uint32_t)payload_size + TI_FILE_CHECKSUM_SIZE;
 
     char usb_name[13];
     ti_format_build_usb_filename(entry->display_name, entry->type, usb_name);
     build_usb_full_path(usb->cwd, usb_name, full_path_buf);
 
-    /* Remove pre-existing destination file if overwriting */
     fat_Delete(&usb->fat, full_path_buf);
 
     if (fat_Create(&usb->fat, usb->cwd, usb_name, 0) != FAT_SUCCESS) {
@@ -135,16 +142,19 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
     ui_progress_t prog;
     ui_progress_begin(&prog, move_mode ? "Moving to USB..." : "Copying to USB...", usb_name, total_file_size, true);
 
-    uint16_t crc = ti_format_write_header(io_buf, entry->raw_name, entry->type, payload_size, entry->archived);
-    size_t buf_fill = TI_FILE_HEADER_SIZE;
+    size_t buf_fill = hdr_size;
     uint32_t bytes_written = 0;
     uint16_t payload_rem = payload_size;
     uint8_t footer_rem = TI_FILE_CHECKSUM_SIZE;
     uint8_t footer_bytes[2] = {0, 0};
     copy_result_t status = COPY_OK;
 
+    if (payload_rem == 0) {
+        footer_bytes[0] = (uint8_t)(crc & 0xFFU);
+        footer_bytes[1] = (uint8_t)((crc >> 8) & 0xFFU);
+    }
+
     while (bytes_written < total_file_size) {
-        /* 1. Fill buffer from calculator variable payload */
         if (payload_rem > 0 && buf_fill < IO_CHUNK_BYTES) {
             size_t space = IO_CHUNK_BYTES - buf_fill;
             size_t to_read = (payload_rem < space) ? payload_rem : space;
@@ -163,7 +173,6 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
             }
         }
 
-        /* 2. Append 2-byte EOF checksum once payload is finished */
         if (payload_rem == 0 && footer_rem > 0 && buf_fill < IO_CHUNK_BYTES) {
             size_t space = IO_CHUNK_BYTES - buf_fill;
             size_t copy_f = (footer_rem < space) ? footer_rem : space;
@@ -173,7 +182,6 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
             footer_rem = (uint8_t)(footer_rem - copy_f);
         }
 
-        /* 3. Pad final sector with zeros and write 512-byte blocks */
         size_t rem_to_write = total_file_size - bytes_written;
         size_t valid_in_chunk = (buf_fill < rem_to_write) ? buf_fill : rem_to_write;
         uint24_t blocks = (uint24_t)((valid_in_chunk + FAT_BLOCK_SIZE - 1U) / FAT_BLOCK_SIZE);
@@ -231,7 +239,6 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
         return COPY_ERR_READ_FAILED;
     }
 
-    /* Read first 512-byte block to inspect header */
     if (fat_ReadFile(&src, 1, io_buf) != 1) {
         fat_CloseFile(&src);
         return COPY_ERR_READ_FAILED;
@@ -244,7 +251,6 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
         return COPY_ERR_FILE_TOO_LARGE;
     }
 
-    /* Verify free RAM before allocating the variable */
     if (os_MemChk(NULL) < ((size_t)meta.payload_size + 256U)) {
         fat_CloseFile(&src);
         return COPY_ERR_NO_RAM;
@@ -260,17 +266,16 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
     ui_progress_begin(&prog, move_mode ? "Moving to Calc..." : "Copying to Calc...", meta.var_name, meta.payload_size, true);
 
     uint16_t calc_crc = 0;
-    if (meta.is_ti_file) {
-        calc_crc = ti_format_checksum_update(0, &io_buf[TI_DATA_HDR_OFFSET], TI_FILE_HEADER_SIZE - TI_DATA_HDR_OFFSET);
+    if (meta.is_ti_file && meta.data_offset > TI_DATA_HDR_OFFSET) {
+        calc_crc = ti_format_checksum_update(0, &io_buf[TI_DATA_HDR_OFFSET], meta.data_offset - TI_DATA_HDR_OFFSET);
     }
 
-    size_t start_offset = meta.is_ti_file ? TI_FILE_HEADER_SIZE : 0U;
+    size_t start_offset = meta.data_offset;
     size_t avail_in_first = (first_valid > start_offset) ? (first_valid - start_offset) : 0U;
     uint16_t payload_rem = meta.payload_size;
     uint32_t bytes_copied = 0;
     copy_result_t status = COPY_OK;
 
-    /* Write payload bytes already buffered inside the first 512-byte sector */
     if (avail_in_first > 0 && payload_rem > 0) {
         size_t to_write = (payload_rem < avail_in_first) ? payload_rem : avail_in_first;
         if (ti_Write(&io_buf[start_offset], 1, to_write, slot) != to_write) {
@@ -285,7 +290,6 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
         }
     }
 
-    /* Stream remaining chunks from USB */
     uint32_t file_pos = (uint32_t)first_valid;
     while (status == COPY_OK && payload_rem > 0) {
         uint32_t rem_file = file_size - file_pos;

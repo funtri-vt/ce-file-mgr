@@ -2,6 +2,7 @@
 #include "ti_format.h"
 #include "../ui/ui_progress.h"
 #include <string.h>
+#include <sys/timers.h>
 #include <fileioc.h>
 #include <ti/vars.h>
 #include <graphx.h>
@@ -10,6 +11,18 @@
 
 static uint8_t stage_buf[LAUNCH_CHUNK_BYTES];
 static char    stage_path[USB_MAX_PATH_LEN];
+
+static void wait_vbus_settle_ms(uint16_t ms) {
+    /* Timer 1 is safe to use after vfs_usb_cleanup() releases Timer 2 */
+    uint32_t target_ticks = (uint32_t)ms * 33U;
+    timer_Disable(1);
+    timer_Set(1, 0);
+    timer_Enable(1, TIMER_32K, TIMER_0INT, TIMER_UP);
+    while (timer_Get(1) < target_ticks) {
+        /* Allow USB flash drive controller to discharge and reset */
+    }
+    timer_Disable(1);
+}
 
 static void build_path(const char *cwd, const char *name, char out[USB_MAX_PATH_LEN]) {
     size_t len = strlen(cwd);
@@ -103,6 +116,7 @@ launch_err_t launcher_run_calc_prgm(
 
     vfs_usb_cleanup(usb);
     gfx_End();
+    wait_vbus_settle_ms(300);
 
     os_RunPrgm(entry->raw_name, &handoff, sizeof(handoff), on_return);
 
@@ -130,7 +144,7 @@ launch_err_t launcher_run_usb_prgm(
     }
 
     uint32_t file_size = fat_GetFileSize(&src);
-    if (file_size < TI_FILE_OVERHEAD || fat_ReadFile(&src, 1, stage_buf) != 1) {
+    if (file_size < TI_FILE_MIN_OVERHEAD || fat_ReadFile(&src, 1, stage_buf) != 1) {
         fat_CloseFile(&src);
         return LAUNCH_ERR_IO_FAILED;
     }
@@ -165,14 +179,15 @@ launch_err_t launcher_run_usb_prgm(
     ui_progress_t prog;
     ui_progress_begin(&prog, "Staging Program...", meta.var_name, meta.payload_size, true);
 
-    size_t avail_first = (first_valid > TI_FILE_HEADER_SIZE) ? (first_valid - TI_FILE_HEADER_SIZE) : 0U;
+    size_t start_offset = meta.data_offset;
+    size_t avail_first = (first_valid > start_offset) ? (first_valid - start_offset) : 0U;
     uint16_t rem = meta.payload_size;
     uint32_t copied = 0;
     bool ok = true;
 
     if (avail_first > 0 && rem > 0) {
         size_t n = (rem < avail_first) ? rem : avail_first;
-        if (ti_Write(&stage_buf[TI_FILE_HEADER_SIZE], 1, n, slot) != n) {
+        if (ti_Write(&stage_buf[start_offset], 1, n, slot) != n) {
             ok = false;
         } else {
             rem = (uint16_t)(rem - n);
