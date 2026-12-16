@@ -1,0 +1,50 @@
+name: Build FILEMGR
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag name for the GitHub Release (e.g., v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and set up CE Toolchain v15.0
+        run: |
+          mkdir -p "$HOME/CEdev"
+          curl -fL "https://github.com/CE-Programming/toolchain/releases/download/v15.0/CEdev-Linux.tar.gz" -o /tmp/CEdev-Linux.tar.gz
+          tar -xzf /tmp/CEdev-Linux.tar.gz -C "$HOME/CEdev" --strip-components=1
+          rm /tmp/CEdev-Linux.tar.gz
+          echo "$HOME/CEdev/bin" >> "$GITHUB_PATH"
+          echo "CEDEV=$HOME/CEdev" >> "$GITHUB_ENV"
+
+      - name: Build project
+        run: make
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FILEMGR
+          path: bin/FILEMGR.8xp
+          if-no-files-found: error
+
+      - name: Create GitHub Release (Manual Trigger Only)
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: Release ${{ inputs.release_tag }}
+          files: bin/FILEMGR.8xp
