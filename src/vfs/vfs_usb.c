@@ -307,7 +307,66 @@ static bool names_equal_ci(const char *a, const char *b) {
     return (*a == '\0' && *b == '\0');
 }
 
+
+static char   last_err_msg[30];
+static char   tree_fail_step = 0;
+static size_t tree_fail_done = 0;
+static char   tree_fail_name[13];
+
+static const char *path_basename(const char *p) {
+    const char *s = strrchr(p, '/');
+    return (s != NULL && s[1] != '\0') ? (s + 1) : p;
+}
+
+static void record_tree_fail(char step, size_t done, const char *name) {
+    tree_fail_step = step;
+    tree_fail_done = done;
+    memset(tree_fail_name, 0, sizeof(tree_fail_name));
+    if (name != NULL) {
+        strncpy(tree_fail_name, name, sizeof(tree_fail_name) - 1);
+    }
+}
+
+static void append_int_str(char *dst, size_t dst_size, int val) {
+    size_t len = strlen(dst);
+    unsigned int uv;
+    if (val < 0) {
+        if (len + 1 < dst_size) {
+            dst[len++] = '-';
+        }
+        uv = (unsigned int)(0L - (long)val);
+    } else {
+        uv = (unsigned int)val;
+    }
+    char rev[10];
+    size_t r = 0;
+    do {
+        rev[r++] = (char)('0' + (uv % 10U));
+        uv /= 10U;
+    } while (uv > 0U && r < sizeof(rev));
+    while (r > 0 && len + 1 < dst_size) {
+        dst[len++] = rev[--r];
+    }
+    dst[len] = '\0';
+}
+
 const char *vfs_usb_strerror(fat_error_t err) {
+    if (tree_fail_step != 0) {
+        memset(last_err_msg, 0, sizeof(last_err_msg));
+        last_err_msg[0] = tree_fail_step;
+        last_err_msg[1] = '#';
+        last_err_msg[2] = '\0';
+        append_int_str(last_err_msg, sizeof(last_err_msg), (int)tree_fail_done);
+        strncat(last_err_msg, " e", sizeof(last_err_msg) - strlen(last_err_msg) - 1);
+        append_int_str(last_err_msg, sizeof(last_err_msg), (int)err);
+        if (tree_fail_name[0] != '\0') {
+            strncat(last_err_msg, " ", sizeof(last_err_msg) - strlen(last_err_msg) - 1);
+            strncat(last_err_msg, tree_fail_name, sizeof(last_err_msg) - strlen(last_err_msg) - 1);
+        }
+        tree_fail_step = 0;
+        return last_err_msg;
+    }
+
     switch (err) {
         case FAT_SUCCESS:                   return "OK";
         case FAT_ERROR_INVALID_PARAM:       return "FAT: invalid param";
@@ -319,15 +378,25 @@ const char *vfs_usb_strerror(fat_error_t err) {
         case FAT_ERROR_FAILED_ALLOC:        return "USB drive full";
         case FAT_ERROR_CLUSTER_CHAIN:       return "FAT: bad chain";
         case FAT_ERROR_DIRECTORY_NOT_EMPTY: return "Folder not empty";
+        case FAT_ERROR_NO_VOLUME_LABEL:     return "FAT: no vol label";
         case FAT_ERROR_RDONLY:              return "Item is read-only";
         case FAT_ERROR_RW_FAILED:           return "FAT: R/W failed";
+        case FAT_ERROR_INVALID_FILESYSTEM:  return "FAT: bad FS";
         case FAT_ERROR_INVALID_SIZE:        return "FAT: invalid size";
+        case FAT_ERROR_INVALID_MAGIC:       return "FAT: bad magic";
+        case FAT_ERROR_INVALID_SIGNATURE:   return "FAT: bad sig";
         case FAT_ERROR_NO_MORE_ENTRIES:     return "FAT: no more ents";
         case FAT_ERROR_INVALID_NAME:        return "Invalid name";
-        default:                            return "USB FAT error";
+        default:
+            memset(last_err_msg, 0, sizeof(last_err_msg));
+            strcpy(last_err_msg, "FAT err ");
+            append_int_str(last_err_msg, sizeof(last_err_msg), (int)err);
+            return last_err_msg;
     }
 }
+
 fat_error_t vfs_usb_create_dir(usb_vfs_ctx_t *ctx, const char *dir_name) {
+    tree_fail_step = 0;
     if (ctx == NULL || !ctx->fat_mounted) {
         return FAT_ERROR_INVALID_PARAM;
     }
@@ -436,6 +505,8 @@ fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_di
         return FAT_ERROR_INVALID_PARAM;
     }
 
+    tree_fail_step = 0;
+
     memset(out, 0, sizeof(*out));
     if (dir_path[0] == '\0' || strlen(dir_path) >= USB_MAX_PATH_LEN) {
         return FAT_ERROR_INVALID_PATH;
@@ -446,6 +517,7 @@ fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_di
     int depth = 0;
     fat_error_t err = fat_OpenDir(&ctx->fat, tree_path, &tree_dirs[0]);
     if (err != FAT_SUCCESS) {
+        record_tree_fail('I', 0, path_basename(tree_path));
         return err;
     }
 
@@ -458,6 +530,7 @@ fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_di
             for (int d = depth; d >= 0; d--) {
                 fat_CloseDir(&tree_dirs[d]);
             }
+            record_tree_fail('I', 0, path_basename(tree_path));
             return err;
         }
 
@@ -492,6 +565,7 @@ fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_di
                 for (int d = depth; d >= 0; d--) {
                     fat_CloseDir(&tree_dirs[d]);
                 }
+                record_tree_fail('I', 0, path_basename(tree_path));
                 return child_err;
             }
             tree_parent_len[depth + 1] = prev_len;
