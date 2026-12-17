@@ -310,17 +310,23 @@ static bool names_equal_ci(const char *a, const char *b) {
 const char *vfs_usb_strerror(fat_error_t err) {
     switch (err) {
         case FAT_SUCCESS:                   return "OK";
+        case FAT_ERROR_INVALID_PARAM:       return "FAT: invalid param";
+        case FAT_ERROR_INVALID_CLUSTER:     return "FAT: bad cluster";
+        case FAT_ERROR_INVALID_POSITION:    return "FAT: bad position";
+        case FAT_ERROR_NOT_FOUND:           return "Not found";
         case FAT_ERROR_EXISTS:              return "Name already exists";
-        case FAT_ERROR_INVALID_NAME:        return "Invalid name";
         case FAT_ERROR_INVALID_PATH:        return "Path too long/bad";
+        case FAT_ERROR_FAILED_ALLOC:        return "USB drive full";
+        case FAT_ERROR_CLUSTER_CHAIN:       return "FAT: bad chain";
         case FAT_ERROR_DIRECTORY_NOT_EMPTY: return "Folder not empty";
         case FAT_ERROR_RDONLY:              return "Item is read-only";
-        case FAT_ERROR_FAILED_ALLOC:        return "USB drive full";
-        case FAT_ERROR_NOT_FOUND:           return "Not found";
+        case FAT_ERROR_RW_FAILED:           return "FAT: R/W failed";
+        case FAT_ERROR_INVALID_SIZE:        return "FAT: invalid size";
+        case FAT_ERROR_NO_MORE_ENTRIES:     return "FAT: no more ents";
+        case FAT_ERROR_INVALID_NAME:        return "Invalid name";
         default:                            return "USB FAT error";
     }
 }
-
 fat_error_t vfs_usb_create_dir(usb_vfs_ctx_t *ctx, const char *dir_name) {
     if (ctx == NULL || !ctx->fat_mounted) {
         return FAT_ERROR_INVALID_PARAM;
@@ -446,7 +452,9 @@ fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_di
     while (depth >= 0) {
         fat_dir_entry_t raw;
         err = fat_ReadDir(&tree_dirs[depth], &raw);
-        if (err != FAT_SUCCESS) {
+        if (err == FAT_ERROR_NO_MORE_ENTRIES) {
+            raw.name[0] = '\0';
+        } else if (err != FAT_SUCCESS) {
             for (int d = depth; d >= 0; d--) {
                 fat_CloseDir(&tree_dirs[d]);
             }
@@ -583,7 +591,7 @@ fat_error_t vfs_usb_delete_tree(
 
         fat_CloseDir(&tree_dirs[0]);
 
-        if (err != FAT_SUCCESS) {
+        if (err != FAT_SUCCESS && err != FAT_ERROR_NO_MORE_ENTRIES) {
             if (use_progress) ui_progress_end(&tree_prog);
             return err;
         }
