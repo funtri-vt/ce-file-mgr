@@ -144,6 +144,8 @@ static void on_gc_start(void) {
 static void on_gc_end(void) {
     gfx_Begin();
     gfx_SetDrawBuffer();
+    gfx_SetTextTransparentColor(254);
+    gfx_SetTextBGColor(254);
     gc_redraw_pending = true;
 }
 
@@ -1216,6 +1218,8 @@ static int app_loop(active_pane_t initial_pane) {
 
     gfx_Begin();
     gfx_SetDrawBuffer();
+    gfx_SetTextTransparentColor(254);
+    gfx_SetTextBGColor(254);
     ti_SetGCBehavior(on_gc_start, on_gc_end);
 
     vfs_calc_scan(&calc_list);
