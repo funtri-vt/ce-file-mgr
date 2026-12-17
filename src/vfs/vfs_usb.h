@@ -74,6 +74,16 @@ bool vfs_usb_enter_dir(usb_vfs_ctx_t *ctx, const char *dir_name);
  */
 bool vfs_usb_go_up(usb_vfs_ctx_t *ctx);
 
+/**
+ * Maps a fatdrvce error code to a short status-bar message (<= 20 chars).
+ */
+const char *vfs_usb_strerror(fat_error_t err);
+
+/**
+ * Creates a directory (1..8 char uppercase 8.3 name: A-Z, 0-9, '_', '-') inside ctx->cwd.
+ */
+fat_error_t vfs_usb_create_dir(usb_vfs_ctx_t *ctx, const char *dir_name);
+
 #ifdef __cplusplus
 }
 #endif

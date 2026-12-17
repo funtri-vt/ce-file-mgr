@@ -294,3 +294,91 @@ bool vfs_usb_enter_dir(usb_vfs_ctx_t *ctx, const char *dir_name) {
     }
     return true;
 }
+
+static bool names_equal_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+        if (ca != cb) return false;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+const char *vfs_usb_strerror(fat_error_t err) {
+    switch (err) {
+        case FAT_SUCCESS:                   return "OK";
+        case FAT_ERROR_EXISTS:              return "Name already exists";
+        case FAT_ERROR_INVALID_NAME:        return "Invalid name";
+        case FAT_ERROR_INVALID_PATH:        return "Path too long/bad";
+        case FAT_ERROR_DIRECTORY_NOT_EMPTY: return "Folder not empty";
+        case FAT_ERROR_RDONLY:              return "Item is read-only";
+        case FAT_ERROR_FAILED_ALLOC:        return "USB drive full";
+        case FAT_ERROR_NOT_FOUND:           return "Not found";
+        default:                            return "USB FAT error";
+    }
+}
+
+fat_error_t vfs_usb_create_dir(usb_vfs_ctx_t *ctx, const char *dir_name) {
+    if (ctx == NULL || !ctx->fat_mounted) {
+        return FAT_ERROR_INVALID_PARAM;
+    }
+    if (dir_name == NULL || dir_name[0] == '\0') {
+        return FAT_ERROR_INVALID_NAME;
+    }
+
+    char upper[9];
+    size_t len = 0;
+    while (dir_name[len] != '\0') {
+        if (len >= 8) {
+            return FAT_ERROR_INVALID_NAME;
+        }
+        char c = dir_name[len];
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 32);
+        }
+        bool valid = (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') ||
+                     (c == '_') || (c == '-');
+        if (!valid) {
+            return FAT_ERROR_INVALID_NAME;
+        }
+        upper[len++] = c;
+    }
+    upper[len] = '\0';
+
+    size_t cwd_len = strlen(ctx->cwd);
+    bool at_root = (cwd_len == 1 && ctx->cwd[0] == '/');
+    if (cwd_len + (at_root ? 0 : 1) + len >= USB_MAX_PATH_LEN) {
+        return FAT_ERROR_INVALID_PATH;
+    }
+
+    fat_dir_t dir;
+    fat_error_t err = fat_OpenDir(&ctx->fat, ctx->cwd, &dir);
+    if (err != FAT_SUCCESS) {
+        return err;
+    }
+
+    bool exists = false;
+    fat_dir_entry_t raw;
+    while (fat_ReadDir(&dir, &raw) == FAT_SUCCESS) {
+        if (raw.name[0] == '\0') {
+            break;
+        }
+        if (raw.attrib & FAT_VOLLABEL) {
+            continue;
+        }
+        if (names_equal_ci(raw.name, upper)) {
+            exists = true;
+            break;
+        }
+    }
+    fat_CloseDir(&dir);
+
+    if (exists) {
+        return FAT_ERROR_EXISTS;
+    }
+
+    return fat_Create(&ctx->fat, ctx->cwd, upper, FAT_DIR);
+}
