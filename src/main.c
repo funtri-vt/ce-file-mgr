@@ -505,14 +505,16 @@ static void build_file_menu(active_pane_t pane, const pane_view_t *calc_view, co
         if (usb_file_batch_n > 0) {
             menu_items[menu_count++] = (menu_item_t){ "Copy Files -> Calc", ACT_COPY_BATCH };
             menu_items[menu_count++] = (menu_item_t){ "Move Files -> Calc", ACT_MOVE_BATCH };
-            menu_items[menu_count++] = (menu_item_t){ "Delete Marked Files", ACT_DELETE_BATCH };
+        }
+        if (batch_n > 0) {
+            menu_items[menu_count++] = (menu_item_t){ "Delete Marked", ACT_DELETE_BATCH };
         }
 
         menu_items[menu_count++] = (menu_item_t){ "Delete File", ACT_DELETE_SINGLE };
     }
 }
 
-static void build_tools_menu(active_pane_t pane) {
+static void build_tools_menu(active_pane_t pane, const pane_view_t *usb_view) {
     menu_count = 0;
     menu_cursor = 0;
     menu_is_tools = true;
@@ -522,12 +524,22 @@ static void build_tools_menu(active_pane_t pane) {
         has_markable = (calc_list.count > 0);
     } else if (usb_ctx.state == USB_STATE_MOUNTED) {
         menu_items[menu_count++] = (menu_item_t){ "New Folder", ACT_NEW_FOLDER };
+        if (usb_ctx.dir_list.count > 0) {
+            const usb_entry_t *ue = &usb_ctx.dir_list.entries[usb_view->cursor];
+            if (ue->is_dir && !ue->is_parent) {
+                menu_items[menu_count++] = (menu_item_t){ "Delete Folder", ACT_DELETE_SINGLE };
+            }
+        }
         for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
             if (!usb_ctx.dir_list.entries[i].is_parent) {
                 has_markable = true;
                 break;
             }
         }
+    }
+
+    if (count_selected_items(pane) > 0) {
+        menu_items[menu_count++] = (menu_item_t){ "Delete Marked", ACT_DELETE_BATCH };
     }
 
     if (has_markable) {
@@ -599,30 +611,79 @@ static void execute_action(
             }
 
             case ACT_DELETE_SINGLE: {
-                calc_op_result_t res = vfs_calc_delete(e);
-                set_toast(vfs_calc_strerror(res));
+                char del_path[USB_MAX_PATH_LEN];
+                build_usb_item_path(ue->name, del_path);
+
+                if (ue->is_dir) {
+                    if (ue->is_parent) {
+                        set_toast("Cannot delete '..'");
+                        break;
+                    }
+                    bool cancelled = false;
+                    fat_error_t err = vfs_usb_delete_tree(&usb_ctx, del_path, true, NULL, &cancelled);
+                    if (cancelled) {
+                        set_toast("Delete cancelled");
+                    } else if (err == FAT_SUCCESS) {
+                        set_toast("Folder deleted");
+                    } else {
+                        set_toast(vfs_usb_strerror(err));
+                    }
+                } else {
+                    fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
+                    set_toast(err == FAT_SUCCESS ? "Deleted USB file" : vfs_usb_strerror(err));
+                }
                 break;
             }
 
             case ACT_DELETE_BATCH: {
-                size_t deleted = 0;
-                calc_op_result_t last_err = CALC_OK;
+                char del_path[USB_MAX_PATH_LEN];
+                size_t deleted_files = 0;
+                size_t deleted_dirs = 0;
+                bool cancelled = false;
+                fat_error_t first_err = FAT_SUCCESS;
 
-                for (size_t i = 0; i < calc_list.count; i++) {
-                    if (!calc_list.entries[i].selected) continue;
-                    calc_op_result_t res = vfs_calc_delete(&calc_list.entries[i]);
-                    if (res == CALC_OK) {
-                        calc_list.entries[i].selected = false;
-                        deleted++;
+                for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
+                    usb_entry_t *item = &usb_ctx.dir_list.entries[i];
+                    if (!item->selected || item->is_parent) continue;
+                    build_usb_item_path(item->name, del_path);
+
+                    if (item->is_dir) {
+                        fat_error_t err = vfs_usb_delete_tree(&usb_ctx, del_path, true, NULL, &cancelled);
+                        if (cancelled) {
+                            break;
+                        }
+                        if (err == FAT_SUCCESS) {
+                            item->selected = false;
+                            deleted_dirs++;
+                        } else if (first_err == FAT_SUCCESS) {
+                            first_err = err;
+                        }
                     } else {
-                        last_err = res;
+                        fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
+                        if (err == FAT_SUCCESS) {
+                            item->selected = false;
+                            deleted_files++;
+                        } else if (first_err == FAT_SUCCESS) {
+                            first_err = err;
+                        }
                     }
                 }
 
-                if (last_err == CALC_OK) {
-                    set_batch_toast("Deleted", deleted, "var(s)");
+                if (cancelled) {
+                    set_toast("Delete cancelled");
+                } else if (first_err != FAT_SUCCESS) {
+                    set_toast(vfs_usb_strerror(first_err));
+                } else if (deleted_dirs > 0 && deleted_files > 0) {
+                    memset(status_toast, 0, sizeof(status_toast));
+                    strcpy(status_toast, "Del ");
+                    append_uint(status_toast, sizeof(status_toast), deleted_files);
+                    strncat(status_toast, " file(s), ", sizeof(status_toast) - strlen(status_toast) - 1);
+                    append_uint(status_toast, sizeof(status_toast), deleted_dirs);
+                    strncat(status_toast, " dir(s)", sizeof(status_toast) - strlen(status_toast) - 1);
+                } else if (deleted_dirs > 0) {
+                    set_batch_toast("Deleted", deleted_dirs, "dir(s)");
                 } else {
-                    set_toast(vfs_calc_strerror(last_err));
+                    set_batch_toast("Deleted", deleted_files, "file(s)");
                 }
                 break;
             }
@@ -1199,6 +1260,137 @@ static bool request_confirmation_if_needed(
     return false;
 }
 
+typedef enum {
+    CONFIRM_NONE = 0,
+    CONFIRM_SHOW,
+    CONFIRM_ABORT
+} confirm_status_t;
+
+static confirm_status_t prepare_confirm(
+    menu_action_id_t act,
+    active_pane_t pane,
+    const pane_view_t *calc_view,
+    const pane_view_t *usb_view
+) {
+    if (pane == PANE_USB && usb_ctx.state == USB_STATE_MOUNTED) {
+        if (act == ACT_DELETE_SINGLE && usb_ctx.dir_list.count > 0) {
+            const usb_entry_t *ue = &usb_ctx.dir_list.entries[usb_view->cursor];
+            if (ue->is_dir) {
+                if (ue->is_parent) {
+                    set_toast("Cannot delete '..'");
+                    return CONFIRM_ABORT;
+                }
+
+                char path[USB_MAX_PATH_LEN];
+                build_usb_item_path(ue->name, path);
+
+                usb_dir_stats_t stats;
+                fat_error_t err = vfs_usb_inspect_dir(&usb_ctx, path, &stats);
+                if (err != FAT_SUCCESS) {
+                    set_toast(vfs_usb_strerror(err));
+                    return CONFIRM_ABORT;
+                }
+                if (stats.depth_exceeded) {
+                    set_toast("Folder nested too deep");
+                    return CONFIRM_ABORT;
+                }
+
+                memset(confirm_title, 0, sizeof(confirm_title));
+                memset(confirm_line1, 0, sizeof(confirm_line1));
+                memset(confirm_line2, 0, sizeof(confirm_line2));
+
+                if (stats.files == 0 && stats.dirs == 0) {
+                    strcpy(confirm_title, "DELETE EMPTY FOLDER");
+                    strcpy(confirm_line1, "Delete: ");
+                    strncat(confirm_line1, ue->name, 20);
+                    strcpy(confirm_line2, "This cannot be undone.");
+                } else {
+                    strcpy(confirm_title, "DELETE NON-EMPTY DIR");
+                    strncpy(confirm_line1, ue->name, 12);
+                    strncat(confirm_line1, ": ", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                    append_uint(confirm_line1, sizeof(confirm_line1), stats.files);
+                    strncat(confirm_line1, "f, ", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                    append_uint(confirm_line1, sizeof(confirm_line1), stats.dirs);
+                    strncat(confirm_line1, "d", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                    strcpy(confirm_line2, "Deletes ALL inside forever!");
+                }
+                pending_action = act;
+                return CONFIRM_SHOW;
+            }
+        }
+
+        if (act == ACT_DELETE_BATCH) {
+            size_t marked_files = 0;
+            size_t marked_dirs = 0;
+            size_t nested_files = 0;
+            size_t nested_dirs = 0;
+            char path[USB_MAX_PATH_LEN];
+
+            for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
+                const usb_entry_t *item = &usb_ctx.dir_list.entries[i];
+                if (!item->selected || item->is_parent) continue;
+
+                if (item->is_dir) {
+                    marked_dirs++;
+                    build_usb_item_path(item->name, path);
+
+                    usb_dir_stats_t stats;
+                    fat_error_t err = vfs_usb_inspect_dir(&usb_ctx, path, &stats);
+                    if (err != FAT_SUCCESS) {
+                        set_toast(vfs_usb_strerror(err));
+                        return CONFIRM_ABORT;
+                    }
+                    if (stats.depth_exceeded) {
+                        set_toast("Folder nested too deep");
+                        return CONFIRM_ABORT;
+                    }
+                    nested_files += stats.files;
+                    nested_dirs += stats.dirs;
+                } else {
+                    marked_files++;
+                }
+            }
+
+            if (marked_files == 0 && marked_dirs == 0) {
+                set_toast("No items marked");
+                return CONFIRM_ABORT;
+            }
+
+            memset(confirm_title, 0, sizeof(confirm_title));
+            memset(confirm_line1, 0, sizeof(confirm_line1));
+            memset(confirm_line2, 0, sizeof(confirm_line2));
+            strcpy(confirm_title, "CONFIRM BATCH DELETE");
+
+            if (marked_dirs == 0) {
+                strcpy(confirm_line1, "Del ");
+                append_uint(confirm_line1, sizeof(confirm_line1), marked_files);
+                strncat(confirm_line1, " marked file(s)?", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                strcpy(confirm_line2, "This cannot be undone.");
+            } else if (nested_files == 0 && nested_dirs == 0) {
+                append_uint(confirm_line1, sizeof(confirm_line1), marked_files);
+                strncat(confirm_line1, " file(s), ", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                append_uint(confirm_line1, sizeof(confirm_line1), marked_dirs);
+                strncat(confirm_line1, " empty dir(s)", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                strcpy(confirm_line2, "This cannot be undone.");
+            } else {
+                strcpy(confirm_line1, "Total: ");
+                append_uint(confirm_line1, sizeof(confirm_line1), marked_files + nested_files);
+                strncat(confirm_line1, "f, ", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                append_uint(confirm_line1, sizeof(confirm_line1), marked_dirs + nested_dirs);
+                strncat(confirm_line1, "d", sizeof(confirm_line1) - strlen(confirm_line1) - 1);
+                strcpy(confirm_line2, "Deletes ALL inside forever!");
+            }
+
+            pending_action = act;
+            return CONFIRM_SHOW;
+        }
+    }
+
+    return request_confirmation_if_needed(act, pane, calc_view, usb_view)
+        ? CONFIRM_SHOW
+        : CONFIRM_NONE;
+}
+
 /* -------------------------------------------------------------------------
  * Main Event Loop & Entry Points
  * ------------------------------------------------------------------------- */
@@ -1344,11 +1536,16 @@ static int app_loop(active_pane_t initial_pane) {
                     refresh_all_panes(&calc_view, &usb_view, true);
                     set_toast("Refreshed");
                     ui_mode = UI_MODE_BROWSE;
-                } else if (request_confirmation_if_needed(act, active_pane, &calc_view, &usb_view)) {
-                    ui_mode = UI_MODE_CONFIRM;
                 } else {
-                    ui_mode = UI_MODE_BROWSE;
-                    execute_action(act, active_pane, &calc_view, &usb_view);
+                    confirm_status_t cs = prepare_confirm(act, active_pane, &calc_view, &usb_view);
+                    if (cs == CONFIRM_SHOW) {
+                        ui_mode = UI_MODE_CONFIRM;
+                    } else if (cs == CONFIRM_NONE) {
+                        ui_mode = UI_MODE_BROWSE;
+                        execute_action(act, active_pane, &calc_view, &usb_view);
+                    } else {
+                        ui_mode = UI_MODE_BROWSE;
+                    }
                 }
             }
         } else {
@@ -1363,7 +1560,7 @@ static int app_loop(active_pane_t initial_pane) {
             }
 
             if (edge_2nd) {
-                build_tools_menu(active_pane);
+                build_tools_menu(active_pane, &usb_view);
                 if (menu_count > 0) {
                     ui_mode = UI_MODE_FILE_MENU;
                     dirty = true;

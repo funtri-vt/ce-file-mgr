@@ -84,6 +84,32 @@ const char *vfs_usb_strerror(fat_error_t err);
  */
 fat_error_t vfs_usb_create_dir(usb_vfs_ctx_t *ctx, const char *dir_name);
 
+#define USB_TREE_MAX_DEPTH 8
+
+typedef struct {
+    size_t files;
+    size_t dirs;
+    bool   depth_exceeded;
+} usb_dir_stats_t;
+
+/**
+ * Pass 1 (read-only): iteratively counts descendant files and subdirectories inside dir_path.
+ * Sets out->depth_exceeded = true if nesting exceeds USB_TREE_MAX_DEPTH or USB_MAX_PATH_LEN.
+ */
+fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_dir_stats_t *out);
+
+/**
+ * Pass 2 (bottom-up): iteratively deletes all contents and then dir_path itself.
+ * Refuses to delete "/", ctx->cwd, any ancestor of ctx->cwd, or trees exceeding USB_TREE_MAX_DEPTH.
+ */
+fat_error_t vfs_usb_delete_tree(
+    usb_vfs_ctx_t *ctx,
+    const char *dir_path,
+    bool show_progress,
+    usb_dir_stats_t *out_deleted,
+    bool *out_cancelled
+);
+
 #ifdef __cplusplus
 }
 #endif

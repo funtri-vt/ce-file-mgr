@@ -1,5 +1,6 @@
 #include "vfs_usb.h"
 #include "fatdrvce.h"
+#include "../ui/ui_progress.h"
 #include <string.h>
 
 /* -------------------------------------------------------------------------
@@ -381,4 +382,272 @@ fat_error_t vfs_usb_create_dir(usb_vfs_ctx_t *ctx, const char *dir_name) {
     }
 
     return fat_Create(&ctx->fat, ctx->cwd, upper, FAT_DIR);
+}
+
+/* -------------------------------------------------------------------------
+ * Iterative Directory Inspect & Delete Engine (.bss state for 4 KiB stack)
+ * ------------------------------------------------------------------------- */
+
+#define USB_DEL_BATCH_SIZE 16
+
+static char          tree_path[USB_MAX_PATH_LEN];
+static char          tree_child_path[USB_MAX_PATH_LEN];
+static fat_dir_t     tree_dirs[USB_TREE_MAX_DEPTH];
+static size_t        tree_parent_len[USB_TREE_MAX_DEPTH];
+static char          tree_file_batch[USB_DEL_BATCH_SIZE][13];
+static char          tree_subdir_name[13];
+static ui_progress_t tree_prog;
+
+static bool join_child_path(const char *dir_path, const char *name, char out[USB_MAX_PATH_LEN]) {
+    size_t dlen = strlen(dir_path);
+    size_t nlen = strlen(name);
+    bool at_root = (dlen == 1 && dir_path[0] == '/');
+    if (dlen + (at_root ? 0U : 1U) + nlen >= USB_MAX_PATH_LEN) {
+        return false;
+    }
+    memcpy(out, dir_path, dlen);
+    size_t pos = dlen;
+    if (!at_root) {
+        out[pos++] = '/';
+    }
+    memcpy(&out[pos], name, nlen + 1U);
+    return true;
+}
+
+static bool is_same_or_parent_path(const char *base, const char *target) {
+    size_t blen = strlen(base);
+    if (blen == 1 && base[0] == '/') {
+        return (target[0] == '/');
+    }
+    if (strncmp(base, target, blen) != 0) {
+        return false;
+    }
+    return (target[blen] == '\0' || target[blen] == '/');
+}
+
+fat_error_t vfs_usb_inspect_dir(usb_vfs_ctx_t *ctx, const char *dir_path, usb_dir_stats_t *out) {
+    if (ctx == NULL || dir_path == NULL || out == NULL || !ctx->fat_mounted) {
+        return FAT_ERROR_INVALID_PARAM;
+    }
+
+    memset(out, 0, sizeof(*out));
+    if (dir_path[0] == '\0' || strlen(dir_path) >= USB_MAX_PATH_LEN) {
+        return FAT_ERROR_INVALID_PATH;
+    }
+
+    strcpy(tree_path, dir_path);
+
+    int depth = 0;
+    fat_error_t err = fat_OpenDir(&ctx->fat, tree_path, &tree_dirs[0]);
+    if (err != FAT_SUCCESS) {
+        return err;
+    }
+
+    while (depth >= 0) {
+        fat_dir_entry_t raw;
+        err = fat_ReadDir(&tree_dirs[depth], &raw);
+        if (err != FAT_SUCCESS) {
+            for (int d = depth; d >= 0; d--) {
+                fat_CloseDir(&tree_dirs[d]);
+            }
+            return err;
+        }
+
+        if (raw.name[0] == '\0') {
+            fat_CloseDir(&tree_dirs[depth]);
+            if (depth > 0) {
+                tree_path[tree_parent_len[depth]] = '\0';
+            }
+            depth--;
+            continue;
+        }
+
+        if ((raw.attrib & FAT_VOLLABEL) ||
+            strcmp(raw.name, ".") == 0 ||
+            strcmp(raw.name, "..") == 0) {
+            continue;
+        }
+
+        if (raw.attrib & FAT_DIR) {
+            out->dirs++;
+            if (depth + 1 >= (int)USB_TREE_MAX_DEPTH) {
+                out->depth_exceeded = true;
+                continue;
+            }
+            size_t prev_len = strlen(tree_path);
+            if (!join_child_path(tree_path, raw.name, tree_child_path)) {
+                out->depth_exceeded = true;
+                continue;
+            }
+            fat_error_t child_err = fat_OpenDir(&ctx->fat, tree_child_path, &tree_dirs[depth + 1]);
+            if (child_err != FAT_SUCCESS) {
+                for (int d = depth; d >= 0; d--) {
+                    fat_CloseDir(&tree_dirs[d]);
+                }
+                return child_err;
+            }
+            tree_parent_len[depth + 1] = prev_len;
+            strcpy(tree_path, tree_child_path);
+            depth++;
+        } else {
+            out->files++;
+        }
+    }
+
+    return FAT_SUCCESS;
+}
+
+fat_error_t vfs_usb_delete_tree(
+    usb_vfs_ctx_t *ctx,
+    const char *dir_path,
+    bool show_progress,
+    usb_dir_stats_t *out_deleted,
+    bool *out_cancelled
+) {
+    if (out_deleted != NULL) {
+        memset(out_deleted, 0, sizeof(*out_deleted));
+    }
+    if (out_cancelled != NULL) {
+        *out_cancelled = false;
+    }
+
+    if (ctx == NULL || dir_path == NULL || !ctx->fat_mounted) {
+        return FAT_ERROR_INVALID_PARAM;
+    }
+    if (dir_path[0] == '\0' || strcmp(dir_path, "/") == 0 || strlen(dir_path) >= USB_MAX_PATH_LEN) {
+        return FAT_ERROR_INVALID_PATH;
+    }
+    if (is_same_or_parent_path(dir_path, ctx->cwd)) {
+        return FAT_ERROR_INVALID_PATH;
+    }
+
+    /* Pass 1: verify depth limit and compute total work for progress bar */
+    usb_dir_stats_t stats;
+    fat_error_t err = vfs_usb_inspect_dir(ctx, dir_path, &stats);
+    if (err != FAT_SUCCESS) {
+        return err;
+    }
+    if (stats.depth_exceeded) {
+        return FAT_ERROR_INVALID_PATH;
+    }
+
+    uint32_t total = (uint32_t)stats.files + (uint32_t)stats.dirs + 1U;
+    uint32_t done = 0;
+    bool use_progress = (show_progress && total > 1U);
+
+    if (use_progress) {
+        const char *root_name = strrchr(dir_path, '/');
+        root_name = (root_name != NULL && root_name[1] != '\0') ? (root_name + 1) : dir_path;
+        ui_progress_begin(&tree_prog, "Deleting folder...", root_name, total, true);
+    }
+
+    /* Pass 2: close dir handle before every fat_Delete() */
+    strcpy(tree_path, dir_path);
+    int depth = 0;
+
+    while (depth >= 0) {
+        err = fat_OpenDir(&ctx->fat, tree_path, &tree_dirs[0]);
+        if (err != FAT_SUCCESS) {
+            if (use_progress) ui_progress_end(&tree_prog);
+            return err;
+        }
+
+        size_t batch_count = 0;
+        bool has_subdir = false;
+        fat_dir_entry_t raw;
+
+        while ((err = fat_ReadDir(&tree_dirs[0], &raw)) == FAT_SUCCESS) {
+            if (raw.name[0] == '\0') {
+                break;
+            }
+            if ((raw.attrib & FAT_VOLLABEL) ||
+                strcmp(raw.name, ".") == 0 ||
+                strcmp(raw.name, "..") == 0) {
+                continue;
+            }
+            if (raw.attrib & FAT_DIR) {
+                if (!has_subdir) {
+                    has_subdir = true;
+                    memcpy(tree_subdir_name, raw.name, sizeof(tree_subdir_name));
+                    tree_subdir_name[sizeof(tree_subdir_name) - 1] = '\0';
+                }
+            } else if (batch_count < USB_DEL_BATCH_SIZE) {
+                memcpy(tree_file_batch[batch_count], raw.name, sizeof(tree_file_batch[0]));
+                tree_file_batch[batch_count][sizeof(tree_file_batch[0]) - 1] = '\0';
+                batch_count++;
+                if (batch_count == USB_DEL_BATCH_SIZE) {
+                    break;
+                }
+            }
+        }
+
+        fat_CloseDir(&tree_dirs[0]);
+
+        if (err != FAT_SUCCESS) {
+            if (use_progress) ui_progress_end(&tree_prog);
+            return err;
+        }
+
+        if (batch_count > 0) {
+            for (size_t i = 0; i < batch_count; i++) {
+                if (!join_child_path(tree_path, tree_file_batch[i], tree_child_path)) {
+                    if (use_progress) ui_progress_end(&tree_prog);
+                    return FAT_ERROR_INVALID_PATH;
+                }
+                err = fat_Delete(&ctx->fat, tree_child_path);
+                if (err != FAT_SUCCESS) {
+                    if (use_progress) ui_progress_end(&tree_prog);
+                    return err;
+                }
+                done++;
+                if (out_deleted != NULL) out_deleted->files++;
+                if (use_progress && !ui_progress_update(&tree_prog, done, tree_file_batch[i])) {
+                    if (out_cancelled != NULL) *out_cancelled = true;
+                    ui_progress_end(&tree_prog);
+                    return FAT_SUCCESS;
+                }
+            }
+        } else if (has_subdir) {
+            if (depth + 1 >= (int)USB_TREE_MAX_DEPTH) {
+                if (use_progress) ui_progress_end(&tree_prog);
+                return FAT_ERROR_INVALID_PATH;
+            }
+            size_t prev_len = strlen(tree_path);
+            if (!join_child_path(tree_path, tree_subdir_name, tree_child_path)) {
+                if (use_progress) ui_progress_end(&tree_prog);
+                return FAT_ERROR_INVALID_PATH;
+            }
+            tree_parent_len[depth + 1] = prev_len;
+            strcpy(tree_path, tree_child_path);
+            depth++;
+        } else {
+            err = fat_Delete(&ctx->fat, tree_path);
+            if (err != FAT_SUCCESS) {
+                if (use_progress) ui_progress_end(&tree_prog);
+                return err;
+            }
+            done++;
+            if (out_deleted != NULL) out_deleted->dirs++;
+            if (use_progress) {
+                const char *dname = strrchr(tree_path, '/');
+                dname = (dname != NULL && dname[1] != '\0') ? (dname + 1) : tree_path;
+                bool keep_going = ui_progress_update(&tree_prog, done, dname);
+                if (!keep_going && depth > 0) {
+                    if (out_cancelled != NULL) *out_cancelled = true;
+                    ui_progress_end(&tree_prog);
+                    return FAT_SUCCESS;
+                }
+            }
+            if (depth > 0) {
+                tree_path[tree_parent_len[depth]] = '\0';
+            }
+            depth--;
+        }
+    }
+
+    if (use_progress) {
+        ui_progress_end(&tree_prog);
+    }
+
+    return FAT_SUCCESS;
 }
