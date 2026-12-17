@@ -44,6 +44,29 @@ copy_result_t copy_calc_to_usb(usb_vfs_ctx_t *usb, const calc_entry_t *entry, bo
  */
 copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry, bool move_mode);
 
+/**
+ * Checks if `filename` already exists inside `dst_dir` on USB (case-insensitive).
+ * If found and `out_is_dir` is non-NULL, sets `*out_is_dir` to true for folders.
+ */
+bool copy_usb_dst_exists(
+    usb_vfs_ctx_t *usb,
+    const char *dst_dir,
+    const char *filename,
+    bool *out_is_dir
+);
+
+/**
+ * Copies (or moves) a single USB file from `usb->cwd` into `dst_dir` using the
+ * shared 4 KiB .bss buffer. Verifies full byte count before deleting source.
+ * Files only: folders are rejected.
+ */
+copy_result_t copy_usb_to_usb_dir(
+    usb_vfs_ctx_t *usb,
+    const usb_entry_t *usb_entry,
+    const char *dst_dir,
+    bool move_mode
+);
+
 #ifdef __cplusplus
 }
 #endif

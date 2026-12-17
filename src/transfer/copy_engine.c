@@ -403,3 +403,266 @@ copy_result_t copy_usb_to_calc(usb_vfs_ctx_t *usb, const usb_entry_t *usb_entry,
 
     return COPY_OK;
 }
+
+/* -------------------------------------------------------------------------
+ * Same-USB File Copy & Move Engine (files only, .bss state for 4 KiB stack)
+ * ------------------------------------------------------------------------- */
+
+static char            dst_path_buf[USB_MAX_PATH_LEN];
+static char            dst_existing_name[13];
+static fat_file_t      usb_src_file;
+static fat_file_t      usb_dst_file;
+static fat_dir_t       probe_dir;
+static fat_dir_entry_t probe_raw;
+static ui_progress_t   usb_copy_prog;
+
+/*
+ * TODO: CEdev v15.0 (and master) bug in fatdrvce's fat_Delete():
+ * On the success path after util_dealloc_cluster_chain, fat_Delete forgets to
+ * load FAT_SUCCESS (0) into HL before returning, leaving -1 (0xFFFFFF) in HL.
+ * Existing calls in copy_calc_to_usb/copy_usb_to_calc ignore the return value;
+ * remove this wrapper once the toolchain patches fat_Delete().
+ */
+static fat_error_t fat_delete_compat(fat_t *fat, const char *path) {
+    fat_error_t err = fat_Delete(fat, path);
+    if ((int)err == -1) {
+        return FAT_SUCCESS;
+    }
+    return err;
+}
+
+static bool ci_equals_local(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+        if (ca != cb) return false;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static bool try_build_usb_full_path(const char *dir, const char *filename, char out[USB_MAX_PATH_LEN]) {
+    size_t dlen = strlen(dir);
+    size_t nlen = strlen(filename);
+    bool at_root = (dlen == 1 && dir[0] == '/');
+    if (dlen + (at_root ? 0U : 1U) + nlen >= USB_MAX_PATH_LEN) {
+        return false;
+    }
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (!at_root) {
+        out[pos++] = '/';
+    }
+    memcpy(&out[pos], filename, nlen + 1U);
+    return true;
+}
+
+static bool probe_dir_entry(
+    usb_vfs_ctx_t *usb,
+    const char *dir_path,
+    const char *target_name,
+    bool *out_is_dir,
+    char out_actual_name[13]
+) {
+    if (out_is_dir != NULL) {
+        *out_is_dir = false;
+    }
+    if (out_actual_name != NULL) {
+        out_actual_name[0] = '\0';
+    }
+    if (fat_OpenDir(&usb->fat, dir_path, &probe_dir) != FAT_SUCCESS) {
+        return false;
+    }
+
+    bool found = false;
+    while (fat_ReadDir(&probe_dir, &probe_raw) == FAT_SUCCESS) {
+        if (probe_raw.name[0] == '\0') {
+            break;
+        }
+        if ((probe_raw.attrib & FAT_VOLLABEL) ||
+            strcmp(probe_raw.name, ".") == 0 ||
+            strcmp(probe_raw.name, "..") == 0) {
+            continue;
+        }
+        if (ci_equals_local(probe_raw.name, target_name)) {
+            found = true;
+            if (out_is_dir != NULL) {
+                *out_is_dir = ((probe_raw.attrib & FAT_DIR) != 0);
+            }
+            if (out_actual_name != NULL) {
+                strncpy(out_actual_name, probe_raw.name, 12);
+                out_actual_name[12] = '\0';
+            }
+            break;
+        }
+    }
+
+    fat_CloseDir(&probe_dir);
+    return found;
+}
+
+bool copy_usb_dst_exists(
+    usb_vfs_ctx_t *usb,
+    const char *dst_dir,
+    const char *filename,
+    bool *out_is_dir
+) {
+    if (usb == NULL || dst_dir == NULL || filename == NULL || !usb->fat_mounted) {
+        if (out_is_dir != NULL) *out_is_dir = false;
+        return false;
+    }
+    return probe_dir_entry(usb, dst_dir, filename, out_is_dir, NULL);
+}
+
+copy_result_t copy_usb_to_usb_dir(
+    usb_vfs_ctx_t *usb,
+    const usb_entry_t *usb_entry,
+    const char *dst_dir,
+    bool move_mode
+) {
+    last_err_detail[0] = '\0';
+
+    if (usb == NULL || usb_entry == NULL || dst_dir == NULL || !usb->fat_mounted) {
+        set_err_detail("USB not mounted", -1);
+        return COPY_ERR_USB_NOT_MOUNTED;
+    }
+    if (usb_entry->is_dir || usb_entry->is_parent) {
+        set_err_detail("Folders skipped", -1);
+        return COPY_ERR_READ_FAILED;
+    }
+    if (ci_equals_local(usb->cwd, dst_dir)) {
+        set_err_detail("Already in folder", -1);
+        return COPY_ERR_WRITE_FAILED;
+    }
+    if (!try_build_usb_full_path(usb->cwd, usb_entry->name, full_path_buf)) {
+        set_err_detail("Src path too long", -1);
+        return COPY_ERR_READ_FAILED;
+    }
+    if (!try_build_usb_full_path(dst_dir, usb_entry->name, dst_path_buf)) {
+        set_err_detail("Dst path too long", -1);
+        return COPY_ERR_WRITE_FAILED;
+    }
+
+    bool dst_is_dir = false;
+    if (probe_dir_entry(usb, dst_dir, usb_entry->name, &dst_is_dir, dst_existing_name)) {
+        if (dst_is_dir) {
+            set_err_detail("Target is a folder", -1);
+            return COPY_ERR_WRITE_FAILED;
+        }
+        if (!try_build_usb_full_path(dst_dir, dst_existing_name, dst_path_buf)) {
+            set_err_detail("Dst path too long", -1);
+            return COPY_ERR_WRITE_FAILED;
+        }
+        fat_error_t derr = fat_delete_compat(&usb->fat, dst_path_buf);
+        if (derr != FAT_SUCCESS) {
+            set_err_detail("Dst delete err", (int)derr);
+            return COPY_ERR_WRITE_FAILED;
+        }
+        try_build_usb_full_path(dst_dir, usb_entry->name, dst_path_buf);
+    }
+
+    fat_error_t ferr = fat_OpenFile(&usb->fat, full_path_buf, 0, &usb_src_file);
+    if (ferr != FAT_SUCCESS) {
+        set_err_detail("Src OpenFile err", (int)ferr);
+        return COPY_ERR_READ_FAILED;
+    }
+
+    uint32_t file_size = fat_GetFileSize(&usb_src_file);
+
+    ferr = fat_Create(&usb->fat, dst_dir, usb_entry->name, 0);
+    if (ferr != FAT_SUCCESS) {
+        fat_CloseFile(&usb_src_file);
+        set_err_detail("Dst fat_Create err", (int)ferr);
+        return COPY_ERR_WRITE_FAILED;
+    }
+
+    ferr = fat_OpenFile(&usb->fat, dst_path_buf, 0, &usb_dst_file);
+    if (ferr != FAT_SUCCESS) {
+        fat_CloseFile(&usb_src_file);
+        fat_delete_compat(&usb->fat, dst_path_buf);
+        set_err_detail("Dst OpenFile err", (int)ferr);
+        return COPY_ERR_WRITE_FAILED;
+    }
+
+    if (file_size > 0) {
+        ferr = fat_SetFileSize(&usb_dst_file, file_size);
+        if (ferr != FAT_SUCCESS) {
+            fat_CloseFile(&usb_dst_file);
+            fat_CloseFile(&usb_src_file);
+            fat_delete_compat(&usb->fat, dst_path_buf);
+            set_err_detail("Dst SetFileSize err", (int)ferr);
+            return COPY_ERR_WRITE_FAILED;
+        }
+    }
+
+    uint32_t bytes_done = 0;
+    copy_result_t status = COPY_OK;
+
+    if (file_size > 0) {
+        ui_progress_begin(
+            &usb_copy_prog,
+            move_mode ? "Moving on USB..." : "Copying on USB...",
+            usb_entry->name,
+            file_size,
+            true
+        );
+    }
+
+    while (bytes_done < file_size) {
+        uint32_t rem = file_size - bytes_done;
+        uint32_t chunk_bytes = (rem < IO_CHUNK_BYTES) ? rem : IO_CHUNK_BYTES;
+        uint24_t blocks = (uint24_t)((chunk_bytes + FAT_BLOCK_SIZE - 1U) / FAT_BLOCK_SIZE);
+        size_t padded_bytes = (size_t)blocks * FAT_BLOCK_SIZE;
+
+        if (fat_ReadFile(&usb_src_file, blocks, io_buf) != blocks) {
+            set_err_detail("Src ReadFile err", -1);
+            status = COPY_ERR_READ_FAILED;
+            break;
+        }
+
+        if (padded_bytes > chunk_bytes) {
+            memset(&io_buf[chunk_bytes], 0, padded_bytes - chunk_bytes);
+        }
+
+        if (fat_WriteFile(&usb_dst_file, blocks, io_buf) != blocks) {
+            set_err_detail("Dst WriteFile err", -1);
+            status = COPY_ERR_WRITE_FAILED;
+            break;
+        }
+
+        bytes_done += chunk_bytes;
+
+        if (!ui_progress_update(&usb_copy_prog, bytes_done, NULL)) {
+            set_err_detail("Transfer cancelled", -1);
+            status = COPY_ERR_CANCELLED;
+            break;
+        }
+    }
+
+    if (file_size > 0) {
+        ui_progress_end(&usb_copy_prog);
+    }
+
+    fat_CloseFile(&usb_dst_file);
+    fat_CloseFile(&usb_src_file);
+
+    if (status != COPY_OK || bytes_done != file_size) {
+        fat_delete_compat(&usb->fat, dst_path_buf);
+        if (status == COPY_OK) {
+            set_err_detail("Size verify failed", -1);
+            return COPY_ERR_WRITE_FAILED;
+        }
+        return status;
+    }
+
+    if (move_mode) {
+        ferr = fat_delete_compat(&usb->fat, full_path_buf);
+        if (ferr != FAT_SUCCESS) {
+            set_err_detail("Src delete err", (int)ferr);
+            return COPY_ERR_WRITE_FAILED;
+        }
+    }
+
+    return COPY_OK;
+}
