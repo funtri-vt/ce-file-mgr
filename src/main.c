@@ -611,79 +611,30 @@ static void execute_action(
             }
 
             case ACT_DELETE_SINGLE: {
-                char del_path[USB_MAX_PATH_LEN];
-                build_usb_item_path(ue->name, del_path);
-
-                if (ue->is_dir) {
-                    if (ue->is_parent) {
-                        set_toast("Cannot delete '..'");
-                        break;
-                    }
-                    bool cancelled = false;
-                    fat_error_t err = vfs_usb_delete_tree(&usb_ctx, del_path, true, NULL, &cancelled);
-                    if (cancelled) {
-                        set_toast("Delete cancelled");
-                    } else if (err == FAT_SUCCESS) {
-                        set_toast("Folder deleted");
-                    } else {
-                        set_toast(vfs_usb_strerror(err));
-                    }
-                } else {
-                    fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
-                    set_toast(err == FAT_SUCCESS ? "Deleted USB file" : vfs_usb_strerror(err));
-                }
+                calc_op_result_t res = vfs_calc_delete(e);
+                set_toast(vfs_calc_strerror(res));
                 break;
             }
 
             case ACT_DELETE_BATCH: {
-                char del_path[USB_MAX_PATH_LEN];
-                size_t deleted_files = 0;
-                size_t deleted_dirs = 0;
-                bool cancelled = false;
-                fat_error_t first_err = FAT_SUCCESS;
+                size_t deleted = 0;
+                calc_op_result_t last_err = CALC_OK;
 
-                for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
-                    usb_entry_t *item = &usb_ctx.dir_list.entries[i];
-                    if (!item->selected || item->is_parent) continue;
-                    build_usb_item_path(item->name, del_path);
-
-                    if (item->is_dir) {
-                        fat_error_t err = vfs_usb_delete_tree(&usb_ctx, del_path, true, NULL, &cancelled);
-                        if (cancelled) {
-                            break;
-                        }
-                        if (err == FAT_SUCCESS) {
-                            item->selected = false;
-                            deleted_dirs++;
-                        } else if (first_err == FAT_SUCCESS) {
-                            first_err = err;
-                        }
+                for (size_t i = 0; i < calc_list.count; i++) {
+                    if (!calc_list.entries[i].selected) continue;
+                    calc_op_result_t res = vfs_calc_delete(&calc_list.entries[i]);
+                    if (res == CALC_OK) {
+                        calc_list.entries[i].selected = false;
+                        deleted++;
                     } else {
-                        fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
-                        if (err == FAT_SUCCESS) {
-                            item->selected = false;
-                            deleted_files++;
-                        } else if (first_err == FAT_SUCCESS) {
-                            first_err = err;
-                        }
+                        last_err = res;
                     }
                 }
 
-                if (cancelled) {
-                    set_toast("Delete cancelled");
-                } else if (first_err != FAT_SUCCESS) {
-                    set_toast(vfs_usb_strerror(first_err));
-                } else if (deleted_dirs > 0 && deleted_files > 0) {
-                    memset(status_toast, 0, sizeof(status_toast));
-                    strcpy(status_toast, "Del ");
-                    append_uint(status_toast, sizeof(status_toast), deleted_files);
-                    strncat(status_toast, " file(s), ", sizeof(status_toast) - strlen(status_toast) - 1);
-                    append_uint(status_toast, sizeof(status_toast), deleted_dirs);
-                    strncat(status_toast, " dir(s)", sizeof(status_toast) - strlen(status_toast) - 1);
-                } else if (deleted_dirs > 0) {
-                    set_batch_toast("Deleted", deleted_dirs, "dir(s)");
+                if (last_err == CALC_OK) {
+                    set_batch_toast("Deleted", deleted, "var(s)");
                 } else {
-                    set_batch_toast("Deleted", deleted_files, "file(s)");
+                    set_toast(vfs_calc_strerror(last_err));
                 }
                 break;
             }
@@ -773,43 +724,77 @@ static void execute_action(
             case ACT_DELETE_SINGLE: {
                 char del_path[USB_MAX_PATH_LEN];
                 build_usb_item_path(ue->name, del_path);
-                fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
-                set_toast(err == FAT_SUCCESS ? "Deleted USB file" : "USB delete failed");
+
+                if (ue->is_dir) {
+                    if (ue->is_parent) {
+                        set_toast("Cannot delete '..'");
+                        break;
+                    }
+                    bool cancelled = false;
+                    fat_error_t err = vfs_usb_delete_tree(&usb_ctx, del_path, true, NULL, &cancelled);
+                    if (cancelled) {
+                        set_toast("Delete cancelled");
+                    } else if (err == FAT_SUCCESS) {
+                        set_toast("Folder deleted");
+                    } else {
+                        set_toast(vfs_usb_strerror(err));
+                    }
+                } else {
+                    fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
+                    set_toast(err == FAT_SUCCESS ? "Deleted USB file" : vfs_usb_strerror(err));
+                }
                 break;
             }
 
             case ACT_DELETE_BATCH: {
                 char del_path[USB_MAX_PATH_LEN];
-                size_t deleted = 0;
-                size_t skipped_dirs = 0;
-                bool any_failed = false;
+                size_t deleted_files = 0;
+                size_t deleted_dirs = 0;
+                bool cancelled = false;
+                fat_error_t first_err = FAT_SUCCESS;
 
                 for (size_t i = 0; i < usb_ctx.dir_list.count; i++) {
                     usb_entry_t *item = &usb_ctx.dir_list.entries[i];
-                    if (!item->selected) continue;
-                    if (item->is_dir) {
-                        skipped_dirs++;
-                        continue;
-                    }
+                    if (!item->selected || item->is_parent) continue;
                     build_usb_item_path(item->name, del_path);
-                    if (fat_Delete(&usb_ctx.fat, del_path) == FAT_SUCCESS) {
-                        item->selected = false;
-                        deleted++;
+
+                    if (item->is_dir) {
+                        fat_error_t err = vfs_usb_delete_tree(&usb_ctx, del_path, true, NULL, &cancelled);
+                        if (cancelled) {
+                            break;
+                        }
+                        if (err == FAT_SUCCESS) {
+                            item->selected = false;
+                            deleted_dirs++;
+                        } else if (first_err == FAT_SUCCESS) {
+                            first_err = err;
+                        }
                     } else {
-                        any_failed = true;
+                        fat_error_t err = fat_Delete(&usb_ctx.fat, del_path);
+                        if (err == FAT_SUCCESS) {
+                            item->selected = false;
+                            deleted_files++;
+                        } else if (first_err == FAT_SUCCESS) {
+                            first_err = err;
+                        }
                     }
                 }
 
-                if (!any_failed) {
-                    if (deleted == 0 && skipped_dirs > 0) {
-                        set_toast("Dirs skipped");
-                    } else if (skipped_dirs > 0) {
-                        set_batch_skip_toast("Deleted", deleted, skipped_dirs);
-                    } else {
-                        set_batch_toast("Deleted", deleted, "file(s)");
-                    }
+                if (cancelled) {
+                    set_toast("Delete cancelled");
+                } else if (first_err != FAT_SUCCESS) {
+                    set_toast(vfs_usb_strerror(first_err));
+                } else if (deleted_dirs > 0 && deleted_files > 0) {
+                    memset(status_toast, 0, sizeof(status_toast));
+                    strcpy(status_toast, "Del ");
+                    append_uint(status_toast, sizeof(status_toast), deleted_files);
+                    strncat(status_toast, " file(s), ", sizeof(status_toast) - strlen(status_toast) - 1);
+                    append_uint(status_toast, sizeof(status_toast), deleted_dirs);
+                    strncat(status_toast, " dir(s)", sizeof(status_toast) - strlen(status_toast) - 1);
+                } else if (deleted_dirs > 0) {
+                    set_batch_toast("Deleted", deleted_dirs, "dir(s)");
                 } else {
-                    set_toast("Some USB deletes failed");
+                    set_batch_toast("Deleted", deleted_files, "file(s)");
                 }
                 break;
             }
