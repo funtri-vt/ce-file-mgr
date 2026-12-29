@@ -25,7 +25,7 @@ jobs:
       - name: Download and set up CE Toolchain v15.0
         run: |
           mkdir -p "$HOME/CEdev"
-          curl -fL "https://github.com/CE-Programming/toolchain/releases/download/v15.0/CEdev-Linux.tar.gz" -o /tmp/CEdev-Linux.tar.gz
+          curl -fL "https://github.com/CE-Programming/toolchain/releases/download/v16.0/CEdev-Linux.tar.gz" -o /tmp/CEdev-Linux.tar.gz
           tar -xzf /tmp/CEdev-Linux.tar.gz -C "$HOME/CEdev" --strip-components=1
           rm /tmp/CEdev-Linux.tar.gz
           echo "$HOME/CEdev/bin" >> "$GITHUB_PATH"
